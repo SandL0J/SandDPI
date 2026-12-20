@@ -8,8 +8,10 @@ using System.Net.NetworkInformation;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security;
+using System.Security.AccessControl;
 using System.Security.Authentication;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.ServiceProcess;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -68,6 +70,7 @@ namespace SandDPI
         public bool HasUpdate { get; set; }
         public string ReleaseUrl { get; set; }
         public string DownloadUrl { get; set; }
+        public string ExpectedSha256 { get; set; }
         public string ErrorMessage { get; set; }
     }
 
@@ -144,6 +147,7 @@ namespace SandDPI
         public const string BrandName = "SandDPI";
 
         [System.Runtime.InteropServices.DllImport("dnsapi.dll", EntryPoint = "DnsFlushResolverCache")]
+        [System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
         private static extern uint DnsFlushResolverCacheNative();
 
         private const string AutoStartTaskName = "SandDPI_AutoStart";
@@ -154,7 +158,7 @@ namespace SandDPI
         private const string MultimediaSysProfileRegPath = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile";
         private const string TcpipInterfacesRegPath = @"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces";
         private static readonly object RngLock = new object();
-        private static readonly Random Rng = new Random();
+        private static readonly RNGCryptoServiceProvider CryptoRng = new RNGCryptoServiceProvider();
         private static readonly Regex PathSanitizeRegex = new Regex(@"[A-Za-z]:\\[^\s""'<>|\)]+", RegexOptions.Compiled);
         private static readonly Regex RobloxConnectRegex = new Regex(@"Connecting to (?:UDMUX server )?(\d+\.\d+\.\d+\.\d+):(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex RobloxDisconnectRegex = new Regex(@"Disconnect(?:ed|ing)?\s+from|Connection\s+lost|Destroying\s+NetworkClient|Replicator\s+destroyed", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -608,45 +612,53 @@ namespace SandDPI
                     row.Success = false;
                     row.StatusText = L.T("nt.status.error", "Hata");
 
-                    string targetIp = null;
-                    IPAddress directIp;
-                    if (IPAddress.TryParse(target.TargetHost, out directIp) && directIp.AddressFamily == AddressFamily.InterNetwork)
+                    try
                     {
-                        targetIp = directIp.ToString();
-                        row.ResolvedIp = targetIp;
-                    }
-                    else
-                    {
-                        string resolvedIp;
-                        int dnsMs;
-                        string dnsErr;
-                        if (!QueryDnsARecord(dnsAddr, dnsPort, target.TargetHost, 1000, out resolvedIp, out dnsMs, out dnsErr))
+                        string targetIp = null;
+                        IPAddress directIp;
+                        if (IPAddress.TryParse(target.TargetHost, out directIp) && directIp.AddressFamily == AddressFamily.InterNetwork)
                         {
-                            row.StatusText = string.IsNullOrEmpty(dnsErr) ? L.T("nt.status.dns_failed", "DNS Başarısız") : dnsErr;
-                            rows[slot] = row;
-                            return;
+                            targetIp = directIp.ToString();
+                            row.ResolvedIp = targetIp;
                         }
-                        targetIp = resolvedIp;
-                        row.ResolvedIp = targetIp;
-                    }
+                        else
+                        {
+                            string resolvedIp;
+                            int dnsMs;
+                            string dnsErr;
+                            if (!QueryDnsARecord(dnsAddr, dnsPort, target.TargetHost, 1000, out resolvedIp, out dnsMs, out dnsErr))
+                            {
+                                row.StatusText = string.IsNullOrEmpty(dnsErr) ? L.T("nt.status.dns_failed", "DNS Başarısız") : dnsErr;
+                                rows[slot] = row;
+                                return;
+                            }
+                            targetIp = resolvedIp;
+                            row.ResolvedIp = targetIp;
+                        }
 
-                    int? avgPingMs;
-                    int? jitterMs;
-                    string pingStatus;
-                    string pingError;
-                    if (MeasureIcmpPingAndJitter(targetIp, 3, 800, out avgPingMs, out jitterMs, out pingStatus, out pingError))
-                    {
-                        row.PingMs = avgPingMs;
-                        row.JitterMs = jitterMs;
-                        row.Success = true;
-                        row.StatusText = L.T("nt.status.ok", "Başarılı");
+                        int? avgPingMs;
+                        int? jitterMs;
+                        string pingStatus;
+                        string pingError;
+                        if (MeasureIcmpPingAndJitter(targetIp, 3, 800, out avgPingMs, out jitterMs, out pingStatus, out pingError))
+                        {
+                            row.PingMs = avgPingMs;
+                            row.JitterMs = jitterMs;
+                            row.Success = true;
+                            row.StatusText = L.T("nt.status.ok", "Başarılı");
+                        }
+                        else
+                        {
+                            row.Success = false;
+                            row.StatusText = !string.IsNullOrEmpty(pingError)
+                                ? string.Format("Ping: {0}", pingError)
+                                : pingStatus;
+                        }
                     }
-                    else
+                    catch (Exception ex)
                     {
                         row.Success = false;
-                        row.StatusText = !string.IsNullOrEmpty(pingError)
-                            ? string.Format("Ping: {0}", pingError)
-                            : pingStatus;
+                        row.StatusText = SanitizePathText(ex.Message);
                     }
 
                     rows[slot] = row;
@@ -838,10 +850,10 @@ namespace SandDPI
             SafeLog(logger, "[Tanı] Bağlantı ve sistem tanısı başlatılıyor...");
 
             DiagnosticCheckRow[] checks = new DiagnosticCheckRow[4];
-            Task tWinDivert = Task.Factory.StartNew(delegate { checks[0] = CheckWinDivertReadiness(); });
-            Task tConflicts = Task.Factory.StartNew(delegate { checks[1] = CheckConflictingSoftware(); });
-            Task tHttps = Task.Factory.StartNew(delegate { checks[2] = CheckLiveHttpsTargets(); });
-            Task tDoh = Task.Factory.StartNew(delegate { checks[3] = CheckDoHReachability(); });
+            Task tWinDivert = Task.Factory.StartNew(delegate { checks[0] = SafeRunDiagnosticCheck(CheckWinDivertReadiness, "WinDivert Sürücü ve Filtre"); });
+            Task tConflicts = Task.Factory.StartNew(delegate { checks[1] = SafeRunDiagnosticCheck(CheckConflictingSoftware, "Çakışan Yazılım / Servis"); });
+            Task tHttps = Task.Factory.StartNew(delegate { checks[2] = SafeRunDiagnosticCheck(CheckLiveHttpsTargets, "Canlı HTTPS / TLS Erişimi"); });
+            Task tDoh = Task.Factory.StartNew(delegate { checks[3] = SafeRunDiagnosticCheck(CheckDoHReachability, "Şifreli DoH (1.1.1.1) Erişimi"); });
 
             Task.WaitAll(tWinDivert, tConflicts, tHttps, tDoh);
 
@@ -862,6 +874,23 @@ namespace SandDPI
 
             SafeLog(logger, "[Tanı] Bağlantı tanısı tamamlandı.");
             return ordered;
+        }
+
+        private static DiagnosticCheckRow SafeRunDiagnosticCheck(Func<DiagnosticCheckRow> checkFunc, string fallbackName)
+        {
+            try
+            {
+                return checkFunc();
+            }
+            catch (Exception ex)
+            {
+                DiagnosticCheckRow row = new DiagnosticCheckRow();
+                row.CheckName = fallbackName;
+                row.Passed = false;
+                row.Details = SanitizePathText(ex.Message);
+                row.Recommendation = string.Empty;
+                return row;
+            }
         }
 
         public static UpdateCheckResult CheckGitHubUpdate()
@@ -921,7 +950,7 @@ namespace SandDPI
 
             Match releaseUrlMatch = Regex.Match(
                 body,
-                "\"html_url\"\\s*:\\s*\"(https://github\\.com/[^\"/]+/[^\"/]+/releases/[^\"]+)\"",
+                "\"html_url\"\\s*:\\s*\"(https://github\\.com/SandL0J/SandDPI/releases/[^\"]+)\"",
                 RegexOptions.IgnoreCase);
             if (releaseUrlMatch.Success)
             {
@@ -930,7 +959,7 @@ namespace SandDPI
 
             Match zipAssetMatch = Regex.Match(
                 body,
-                "\"browser_download_url\"\\s*:\\s*\"([^\"]+\\.zip)\"",
+                "\"browser_download_url\"\\s*:\\s*\"(https://github\\.com/SandL0J/SandDPI/releases/download/[^\"]+\\.zip)\"",
                 RegexOptions.IgnoreCase);
             if (zipAssetMatch.Success)
             {
@@ -940,12 +969,225 @@ namespace SandDPI
             {
                 Match anyAssetMatch = Regex.Match(
                     body,
-                    "\"browser_download_url\"\\s*:\\s*\"([^\"]+)\"",
+                    "\"browser_download_url\"\\s*:\\s*\"(https://github\\.com/SandL0J/SandDPI/releases/download/[^\"]+)\"",
                     RegexOptions.IgnoreCase);
                 result.DownloadUrl = anyAssetMatch.Success ? anyAssetMatch.Groups[1].Value : result.ReleaseUrl;
             }
 
+            if (result.HasUpdate &&
+                !string.IsNullOrEmpty(result.DownloadUrl) &&
+                result.DownloadUrl.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            {
+                Match sumsMatch = Regex.Match(
+                    body,
+                    "\"browser_download_url\"\\s*:\\s*\"(https://github\\.com/SandL0J/SandDPI/releases/download/[^\"]*SHA256SUMS\\.txt)\"",
+                    RegexOptions.IgnoreCase);
+                if (sumsMatch.Success)
+                {
+                    result.ExpectedSha256 = FetchExpectedZipSha256(sumsMatch.Groups[1].Value, result.DownloadUrl);
+                }
+            }
+
             return result;
+        }
+
+        private static string FetchExpectedZipSha256(string checksumsUrl, string zipDownloadUrl)
+        {
+            if (string.IsNullOrWhiteSpace(checksumsUrl) || string.IsNullOrWhiteSpace(zipDownloadUrl))
+            {
+                return null;
+            }
+
+            Uri zipUri;
+            if (!Uri.TryCreate(zipDownloadUrl.Trim(), UriKind.Absolute, out zipUri))
+            {
+                return null;
+            }
+
+            string targetZipFileName = Uri.UnescapeDataString(Path.GetFileName(zipUri.AbsolutePath) ?? string.Empty);
+            if (string.IsNullOrEmpty(targetZipFileName))
+            {
+                return null;
+            }
+
+            string sumsBody;
+            if (!TryFetchGitHubTrustedText(checksumsUrl.Trim(), 5000, out sumsBody) || string.IsNullOrEmpty(sumsBody))
+            {
+                return null;
+            }
+
+            string[] lines = sumsBody.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim().TrimStart('\uFEFF');
+                if (line.Length < 66 || line[0] == '#')
+                {
+                    continue;
+                }
+
+                Match m = Regex.Match(line, @"^([0-9a-fA-F]{64})\s+\*?(.+)$");
+                if (!m.Success)
+                {
+                    continue;
+                }
+
+                string hashHex = m.Groups[1].Value.ToLowerInvariant();
+                string fileName = Path.GetFileName(m.Groups[2].Value.Trim());
+                if (string.Equals(fileName, targetZipFileName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return hashHex;
+                }
+            }
+
+            return null;
+        }
+
+        private static bool IsTrustedGitHubAssetUri(Uri uri, bool isInitial)
+        {
+            if (uri == null ||
+                !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+                !uri.IsDefaultPort ||
+                !string.IsNullOrEmpty(uri.UserInfo))
+            {
+                return false;
+            }
+
+            string host = uri.Host ?? string.Empty;
+            if (string.Equals(host, "github.com", StringComparison.OrdinalIgnoreCase))
+            {
+                string rawPath = uri.AbsolutePath ?? string.Empty;
+                string unescapedPath = Uri.UnescapeDataString(rawPath);
+                return rawPath.StartsWith("/SandL0J/SandDPI/", StringComparison.OrdinalIgnoreCase) &&
+                       unescapedPath.StartsWith("/SandL0J/SandDPI/", StringComparison.OrdinalIgnoreCase) &&
+                       unescapedPath.IndexOf("..", StringComparison.Ordinal) < 0;
+            }
+
+            if (isInitial)
+            {
+                return false;
+            }
+
+            return string.Equals(host, "objects.githubusercontent.com", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(host, "release-assets.githubusercontent.com", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool TryFetchGitHubTrustedText(string url, int timeoutMs, out string body)
+        {
+            body = null;
+            Uri currentUri;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out currentUri) || !IsTrustedGitHubAssetUri(currentUri, true))
+            {
+                return false;
+            }
+
+            EnsureTls12();
+            const int maxRedirects = 8;
+            const int maxBytes = 256 * 1024;
+
+            try
+            {
+                for (int hop = 0; hop <= maxRedirects; hop++)
+                {
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(currentUri);
+                    req.Method = "GET";
+                    req.Timeout = timeoutMs;
+                    req.ReadWriteTimeout = timeoutMs;
+                    req.AllowAutoRedirect = false;
+                    req.KeepAlive = false;
+                    req.UserAgent = BrandName + "/" + CurrentVersion;
+                    req.Accept = "text/plain, */*";
+
+                    HttpWebResponse resp = null;
+                    try
+                    {
+                        resp = (HttpWebResponse)req.GetResponse();
+                    }
+                    catch (WebException wex)
+                    {
+                        HttpWebResponse errResp = wex.Response as HttpWebResponse;
+                        if (errResp != null)
+                        {
+                            int errStatus = (int)errResp.StatusCode;
+                            if (errStatus == 301 || errStatus == 302 || errStatus == 303 || errStatus == 307 || errStatus == 308)
+                            {
+                                resp = errResp;
+                            }
+                            else
+                            {
+                                errResp.Close();
+                                return false;
+                            }
+                        }
+                        else
+                        {
+                            return false;
+                        }
+                    }
+
+                    using (resp)
+                    {
+                        int statusInt = (int)resp.StatusCode;
+                        if (statusInt == 301 || statusInt == 302 || statusInt == 303 || statusInt == 307 || statusInt == 308)
+                        {
+                            string location = resp.Headers["Location"];
+                            Uri nextUri;
+                            if (string.IsNullOrWhiteSpace(location) ||
+                                !Uri.TryCreate(currentUri, location.Trim(), out nextUri) ||
+                                !IsTrustedGitHubAssetUri(nextUri, false))
+                            {
+                                return false;
+                            }
+                            currentUri = nextUri;
+                            continue;
+                        }
+
+                        if (resp.StatusCode != HttpStatusCode.OK)
+                        {
+                            return false;
+                        }
+
+                        using (Stream stream = resp.GetResponseStream())
+                        {
+                            if (stream == null)
+                            {
+                                return false;
+                            }
+
+                            using (MemoryStream ms = new MemoryStream())
+                            {
+                                byte[] buf = new byte[4096];
+                                int n;
+                                while ((n = stream.Read(buf, 0, buf.Length)) > 0)
+                                {
+                                    int remaining = maxBytes - (int)ms.Length;
+                                    if (remaining <= 0)
+                                    {
+                                        break;
+                                    }
+                                    int toWrite = n <= remaining ? n : remaining;
+                                    ms.Write(buf, 0, toWrite);
+                                    if (toWrite < n)
+                                    {
+                                        break;
+                                    }
+                                }
+                                ms.Position = 0;
+                                using (StreamReader reader = new StreamReader(ms, Encoding.UTF8, true))
+                                {
+                                    body = reader.ReadToEnd();
+                                }
+                            }
+                        }
+
+                        return !string.IsNullOrEmpty(body);
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            return false;
         }
 
         public static StrategyFinderResult RunStrategyFinder(string dnsEndpointSpec, string blacklistPath, Action<string> logger = null)
@@ -1394,16 +1636,23 @@ namespace SandDPI
                     string candidateIp;
                     string candidatePort;
                     bool fileSawDisconnect;
-                    if (TryFindLatestRobloxConnectInLog(candidate.FullName, out candidateIp, out candidatePort, out fileSawDisconnect))
+                    try
                     {
-                        foundIpStr = candidateIp;
-                        foundPortStr = candidatePort;
-                        break;
-                    }
+                        if (TryFindLatestRobloxConnectInLog(candidate.FullName, out candidateIp, out candidatePort, out fileSawDisconnect))
+                        {
+                            foundIpStr = candidateIp;
+                            foundPortStr = candidatePort;
+                            break;
+                        }
 
-                    if (fileSawDisconnect)
+                        if (fileSawDisconnect)
+                        {
+                            sawDisconnectedSession = true;
+                        }
+                    }
+                    catch
                     {
-                        sawDisconnectedSession = true;
+                        continue;
                     }
                 }
 
@@ -1422,7 +1671,9 @@ namespace SandDPI
                 int parsedPort;
                 if (!IPAddress.TryParse(ipStr, out parsedIp) ||
                     parsedIp.AddressFamily != AddressFamily.InterNetwork ||
-                    !int.TryParse(portStr, out parsedPort))
+                    !int.TryParse(portStr, out parsedPort) ||
+                    parsedPort < 1 ||
+                    parsedPort > 65535)
                 {
                     info.StatusText = "Oyun sunucusu adresi ayrıştırılamadı.";
                     return info;
@@ -1740,69 +1991,57 @@ namespace SandDPI
             {
             }
 
+            bool hklmHasValidBackup = false;
+            bool hklmCorrupted = false;
             try
             {
-                using (RegistryKey backupKey = Registry.CurrentUser.OpenSubKey(LatencyBackupRegPath, false))
+                using (RegistryKey backupKey = Registry.LocalMachine.OpenSubKey(LatencyBackupRegPath, false))
                 {
                     if (backupKey != null)
                     {
-                        bool corrupted = false;
-                        try
-                        {
-                            backupKey.GetValueNames();
-                            object savedObj = backupKey.GetValue("BackupSaved");
-                            if (savedObj != null)
-                            {
-                                int savedVal = Convert.ToInt32(savedObj);
-                                if (savedVal != 0 && savedVal != 1)
-                                {
-                                    corrupted = true;
-                                }
-                            }
-
-                            string[] subKeys = backupKey.GetSubKeyNames();
-                            if (subKeys != null)
-                            {
-                                for (int s = 0; s < subKeys.Length; s++)
-                                {
-                                    using (RegistryKey sub = backupKey.OpenSubKey(subKeys[s], false))
-                                    {
-                                        if (sub != null)
-                                        {
-                                            sub.GetValueNames();
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        catch
-                        {
-                            corrupted = true;
-                        }
-
-                        if (corrupted)
-                        {
-                            try
-                            {
-                                Registry.CurrentUser.DeleteSubKeyTree(LatencyBackupRegPath, false);
-                                backupCleaned = true;
-                            }
-                            catch
-                            {
-                            }
-                        }
+                        hklmCorrupted = !ValidateLatencyBackupKey(backupKey, out hklmHasValidBackup);
                     }
                 }
             }
             catch
             {
-                try
+                hklmCorrupted = true;
+            }
+
+            if (hklmCorrupted)
+            {
+                if (TryDeleteRegistrySubKeyTree(Registry.LocalMachine, LatencyBackupRegPath))
                 {
-                    Registry.CurrentUser.DeleteSubKeyTree(LatencyBackupRegPath, false);
                     backupCleaned = true;
                 }
-                catch
+            }
+
+            // Also validate/clean legacy HKCU LatencyBackup (corrupted or redundant after HKLM migration)
+            bool hkcuHasValidBackup = false;
+            bool hkcuCorrupted = false;
+            bool hkcuExists = false;
+            try
+            {
+                using (RegistryKey legacyKey = Registry.CurrentUser.OpenSubKey(LatencyBackupRegPath, false))
                 {
+                    if (legacyKey != null)
+                    {
+                        hkcuExists = true;
+                        hkcuCorrupted = !ValidateLatencyBackupKey(legacyKey, out hkcuHasValidBackup);
+                    }
+                }
+            }
+            catch
+            {
+                hkcuExists = true;
+                hkcuCorrupted = true;
+            }
+
+            if (hkcuExists && (hkcuCorrupted || hklmHasValidBackup))
+            {
+                if (TryDeleteRegistrySubKeyTree(Registry.CurrentUser, LatencyBackupRegPath) && hkcuCorrupted)
+                {
+                    backupCleaned = true;
                 }
             }
 
@@ -1821,7 +2060,7 @@ namespace SandDPI
             return "Başlangıç sağlık kontrolü temiz (çakışan süreç yok).";
         }
 
-        private static IPAddress ResolveIpv4Address(string hostOrIp)
+        private static IPAddress ResolveIpv4Address(string hostOrIp, int timeoutMs = 1500)
         {
             IPAddress parsed;
             if (IPAddress.TryParse(hostOrIp, out parsed))
@@ -1829,19 +2068,7 @@ namespace SandDPI
                 return parsed.AddressFamily == AddressFamily.InterNetwork ? parsed : null;
             }
 
-            IPAddress[] addresses = Dns.GetHostAddresses(hostOrIp);
-            if (addresses != null)
-            {
-                for (int i = 0; i < addresses.Length; i++)
-                {
-                    if (addresses[i] != null && addresses[i].AddressFamily == AddressFamily.InterNetwork)
-                    {
-                        return addresses[i];
-                    }
-                }
-            }
-
-            return null;
+            return ResolveFreshIpv4WithTimeout(hostOrIp, timeoutMs);
         }
 
         public static string GetWindowsDefenderGuideText()
@@ -1862,7 +2089,9 @@ namespace SandDPI
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = "ms-settings:windowsdefender";
                 psi.UseShellExecute = true;
-                Process.Start(psi);
+                using (Process proc = Process.Start(psi))
+                {
+                }
                 return true;
             }
             catch (Exception ex)
@@ -1881,12 +2110,21 @@ namespace SandDPI
 
             try
             {
-                using (RegistryKey backupKey = Registry.CurrentUser.OpenSubKey(LatencyBackupRegPath, false))
+                using (RegistryKey backupKey = Registry.LocalMachine.OpenSubKey(LatencyBackupRegPath, false))
                 {
-                    if (backupKey != null)
+                    int savedVal;
+                    if (backupKey != null && TryReadRegistryInt32(backupKey, "BackupSaved", out savedVal) && savedVal == 1)
                     {
-                        object savedVal = backupKey.GetValue("BackupSaved");
-                        if (savedVal != null && Convert.ToInt32(savedVal) == 1)
+                        status.HasBackup = true;
+                    }
+                }
+
+                if (!status.HasBackup)
+                {
+                    using (RegistryKey legacyBackupKey = Registry.CurrentUser.OpenSubKey(LatencyBackupRegPath, false))
+                    {
+                        int savedVal;
+                        if (legacyBackupKey != null && TryReadRegistryInt32(legacyBackupKey, "BackupSaved", out savedVal) && savedVal == 1)
                         {
                             status.HasBackup = true;
                         }
@@ -1896,13 +2134,10 @@ namespace SandDPI
                 bool throttlingDisabled = false;
                 using (RegistryKey mmKey = Registry.LocalMachine.OpenSubKey(MultimediaSysProfileRegPath, false))
                 {
-                    if (mmKey != null)
+                    int nti;
+                    if (mmKey != null && TryReadRegistryInt32(mmKey, "NetworkThrottlingIndex", out nti) && nti == -1)
                     {
-                        object nti = mmKey.GetValue("NetworkThrottlingIndex");
-                        if (nti != null && Convert.ToInt32(nti) == -1)
-                        {
-                            throttlingDisabled = true;
-                        }
+                        throttlingDisabled = true;
                     }
                 }
 
@@ -1916,10 +2151,11 @@ namespace SandDPI
                         {
                             continue;
                         }
-                        object ackFreq = nicKey.GetValue("TcpAckFrequency");
-                        object noDelay = nicKey.GetValue("TCPNoDelay");
-                        if (ackFreq != null && noDelay != null &&
-                            Convert.ToInt32(ackFreq) == 1 && Convert.ToInt32(noDelay) == 1)
+                        int ackFreq;
+                        int noDelay;
+                        if (TryReadRegistryInt32(nicKey, "TcpAckFrequency", out ackFreq) &&
+                            TryReadRegistryInt32(nicKey, "TCPNoDelay", out noDelay) &&
+                            ackFreq == 1 && noDelay == 1)
                         {
                             optimizedNicCount++;
                         }
@@ -2024,36 +2260,20 @@ namespace SandDPI
 
             try
             {
-                ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = "ipconfig.exe";
-                psi.Arguments = "/flushdns";
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                psi.RedirectStandardOutput = true;
-                psi.RedirectStandardError = true;
+                string ipconfigPath = Path.Combine(Environment.SystemDirectory, "ipconfig.exe");
+                string stdout;
+                string stderr;
+                int exitCode = RunProcessCapture(ipconfigPath, "/flushdns", 5000, out stdout, out stderr);
 
-                using (Process proc = Process.Start(psi))
+                if (exitCode == 0)
                 {
-                    if (proc == null)
-                    {
-                        SafeLog(logger, "[DNS] ipconfig.exe başlatılamadı.");
-                        return false;
-                    }
-
-                    string stdout = proc.StandardOutput.ReadToEnd();
-                    string stderr = proc.StandardError.ReadToEnd();
-                    proc.WaitForExit(5000);
-
-                    if (proc.ExitCode == 0)
-                    {
-                        SafeLog(logger, "[DNS] Windows DNS önbelleği temizlendi (ipconfig /flushdns).");
-                        return true;
-                    }
-
-                    string msg = !string.IsNullOrEmpty(stderr) ? stderr.Trim() : stdout.Trim();
-                    SafeLog(logger, string.Format("[DNS] Önbellek temizleme başarısız (kod {0}): {1}", proc.ExitCode, msg));
-                    return false;
+                    SafeLog(logger, "[DNS] Windows DNS önbelleği temizlendi (ipconfig /flushdns).");
+                    return true;
                 }
+
+                string msg = !string.IsNullOrEmpty(stderr) ? stderr.Trim() : stdout.Trim();
+                SafeLog(logger, string.Format("[DNS] Önbellek temizleme başarısız (kod {0}): {1}", exitCode, msg));
+                return false;
             }
             catch (Exception ex)
             {
@@ -2110,27 +2330,33 @@ namespace SandDPI
                             }
 
                             string domain = domains[idx];
-                            if (useDohProxy)
+                            try
                             {
-                                // Resolve via OS resolver -> intercepted by WinDivert DoH proxy, warming both _dohCache and dnscache without plaintext UDP 53 leaks
-                                IPAddress[] addrs = ResolveHostAddressesWithTimeout(domain, 1400);
-                                if (addrs != null && addrs.Length > 0)
+                                if (useDohProxy)
                                 {
-                                    Interlocked.Increment(ref warmed);
+                                    // Resolve via OS resolver -> intercepted by WinDivert DoH proxy, warming both _dohCache and dnscache without plaintext UDP 53 leaks
+                                    IPAddress[] addrs = ResolveHostAddressesWithTimeout(domain, 1400);
+                                    if (addrs != null && addrs.Length > 0)
+                                    {
+                                        Interlocked.Increment(ref warmed);
+                                    }
+                                }
+                                else
+                                {
+                                    string ip;
+                                    int ms;
+                                    string err;
+                                    if (QueryDnsARecord(dnsAddr, dnsPort, domain, 600, out ip, out ms, out err) && !IsBogonOrPrivateIpv4(ip))
+                                    {
+                                        Interlocked.Increment(ref warmed);
+                                    }
+
+                                    // Also touch system resolver briefly so OS dnscache stores the redirected entry
+                                    ResolveHostAddressesWithTimeout(domain, 500);
                                 }
                             }
-                            else
+                            catch
                             {
-                                string ip;
-                                int ms;
-                                string err;
-                                if (QueryDnsARecord(dnsAddr, dnsPort, domain, 600, out ip, out ms, out err) && !IsBogonOrPrivateIpv4(ip))
-                                {
-                                    Interlocked.Increment(ref warmed);
-                                }
-
-                                // Also touch system resolver briefly so OS dnscache stores the redirected entry
-                                ResolveHostAddressesWithTimeout(domain, 500);
                             }
                         }
                     });
@@ -2147,7 +2373,8 @@ namespace SandDPI
             {
                 string stdout;
                 string stderr;
-                int exitCode = RunProcessCapture("schtasks.exe", string.Format("/Query /TN \"{0}\"", AutoStartTaskName), 4000, out stdout, out stderr);
+                string schtasksPath = Path.Combine(Environment.SystemDirectory, "schtasks.exe");
+                int exitCode = RunProcessCapture(schtasksPath, string.Format("/Query /TN \"{0}\"", AutoStartTaskName), 4000, out stdout, out stderr);
                 return exitCode == 0;
             }
             catch
@@ -2166,8 +2393,9 @@ namespace SandDPI
                 {
                     string delOut;
                     string delErr;
+                    string schtasksPath = Path.Combine(Environment.SystemDirectory, "schtasks.exe");
                     int delCode = RunProcessCapture(
-                        "schtasks.exe",
+                        schtasksPath,
                         string.Format("/Delete /TN \"{0}\" /F", AutoStartTaskName),
                         5000,
                         out delOut,
@@ -2186,13 +2414,32 @@ namespace SandDPI
                     return false;
                 }
 
-                if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath))
+                if (string.IsNullOrWhiteSpace(exePath))
                 {
                     error = "Uygulama yürütülebilir dosya yolu geçersiz veya bulunamadı.";
                     return false;
                 }
 
-                string workDir = Path.GetDirectoryName(exePath) ?? string.Empty;
+                string trimmedExePath = exePath.Trim();
+                if (trimmedExePath.IndexOf('"') >= 0 ||
+                    trimmedExePath.IndexOf('\r') >= 0 ||
+                    trimmedExePath.IndexOf('\n') >= 0)
+                {
+                    error = "Uygulama yolunda desteklenmeyen karakter bulunuyor.";
+                    return false;
+                }
+
+                string fullExePath = Path.GetFullPath(trimmedExePath);
+                if (!File.Exists(fullExePath))
+                {
+                    error = "Uygulama yürütülebilir dosya yolu geçersiz veya bulunamadı.";
+                    return false;
+                }
+
+                string workDir = Path.GetDirectoryName(fullExePath) ?? string.Empty;
+                string xmlCommand = fullExePath.IndexOf(' ') >= 0
+                    ? ("\"" + fullExePath + "\"")
+                    : fullExePath;
                 string xmlContent =
                     "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
                     "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
@@ -2228,26 +2475,35 @@ namespace SandDPI
                     "  </Settings>\r\n" +
                     "  <Actions Context=\"Author\">\r\n" +
                     "    <Exec>\r\n" +
-                    "      <Command>" + SecurityElement.Escape(exePath) + "</Command>\r\n" +
+                    "      <Command>" + SecurityElement.Escape(xmlCommand) + "</Command>\r\n" +
                     "      <Arguments>--autostart</Arguments>\r\n" +
                     "      <WorkingDirectory>" + SecurityElement.Escape(workDir) + "</WorkingDirectory>\r\n" +
                     "    </Exec>\r\n" +
                     "  </Actions>\r\n" +
                     "</Task>\r\n";
 
-                string tempXmlPath = Path.Combine(Path.GetTempPath(), "SandDPI_AutoStart_" + Guid.NewGuid().ToString("N") + ".xml");
+                string taskStageDir = null;
+                string tempXmlPath = null;
                 string stdout = string.Empty;
                 string stderr = string.Empty;
                 int exitCode = -1;
+                string schtasksExe = Path.Combine(Environment.SystemDirectory, "schtasks.exe");
                 try
                 {
+                    taskStageDir = CreateSecureAdminStagingSubDir("TaskStaging");
+                    tempXmlPath = Path.Combine(taskStageDir, "SandDPI_AutoStart_" + Guid.NewGuid().ToString("N") + ".xml");
                     File.WriteAllText(tempXmlPath, xmlContent, Encoding.Unicode);
                     string xmlArgs = string.Format("/Create /TN \"{0}\" /XML \"{1}\" /F", AutoStartTaskName, tempXmlPath);
-                    exitCode = RunProcessCapture("schtasks.exe", xmlArgs, 6000, out stdout, out stderr);
+                    exitCode = RunProcessCapture(schtasksExe, xmlArgs, 6000, out stdout, out stderr);
+                }
+                catch
+                {
+                    exitCode = -1;
                 }
                 finally
                 {
-                    try { if (File.Exists(tempXmlPath)) File.Delete(tempXmlPath); } catch { }
+                    try { if (!string.IsNullOrEmpty(tempXmlPath) && File.Exists(tempXmlPath)) File.Delete(tempXmlPath); } catch { }
+                    try { if (!string.IsNullOrEmpty(taskStageDir) && Directory.Exists(taskStageDir)) Directory.Delete(taskStageDir, true); } catch { }
                 }
 
                 if (exitCode == 0)
@@ -2256,13 +2512,13 @@ namespace SandDPI
                 }
 
                 // Fallback to CLI parameters if XML import is rejected by system policy
-                string taskRun = "\"" + exePath + "\" --autostart";
+                string taskRun = "\"" + fullExePath + "\" --autostart";
                 string escapedTaskRun = taskRun.Replace("\"", "\\\"");
                 string args = string.Format(
                     "/Create /TN \"{0}\" /TR \"{1}\" /SC ONLOGON /RL HIGHEST /F",
                     AutoStartTaskName,
                     escapedTaskRun);
-                exitCode = RunProcessCapture("schtasks.exe", args, 6000, out stdout, out stderr);
+                exitCode = RunProcessCapture(schtasksExe, args, 6000, out stdout, out stderr);
                 if (exitCode == 0)
                 {
                     return true;
@@ -2279,6 +2535,59 @@ namespace SandDPI
             {
                 error = ex.Message;
                 return false;
+            }
+        }
+
+        private static string CreateSecureAdminStagingSubDir(string categoryName)
+        {
+            string programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+            if (string.IsNullOrEmpty(programData))
+            {
+                throw new InvalidOperationException("ProgramData dizini çözümlenemedi.");
+            }
+
+            DirectorySecurity dirSec = new DirectorySecurity();
+            dirSec.SetAccessRuleProtection(true, false);
+            dirSec.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+            dirSec.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+
+            string appRoot = Path.Combine(programData, "SandDPI");
+            EnsureSecureNonReparseDirectory(appRoot, dirSec);
+
+            string categoryRoot = Path.Combine(appRoot, categoryName);
+            EnsureSecureNonReparseDirectory(categoryRoot, dirSec);
+
+            string stageDir = Path.Combine(categoryRoot, Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(stageDir, dirSec);
+            Directory.SetAccessControl(stageDir, dirSec);
+            return stageDir;
+        }
+
+        private static void EnsureSecureNonReparseDirectory(string path, DirectorySecurity dirSec)
+        {
+            if (Directory.Exists(path))
+            {
+                FileAttributes attrs = File.GetAttributes(path);
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new IOException("Güvenli geçici klasör yolunda beklenmeyen bağlantı noktası (reparse point) tespit edildi.");
+                }
+                Directory.SetAccessControl(path, dirSec);
+            }
+            else
+            {
+                Directory.CreateDirectory(path, dirSec);
+                Directory.SetAccessControl(path, dirSec);
             }
         }
 
@@ -2348,6 +2657,15 @@ namespace SandDPI
                     sw.Stop();
                     latencyMs = (int)sw.ElapsedMilliseconds;
 
+                    if (remoteEp == null ||
+                        remoteEp.Address == null ||
+                        !remoteEp.Address.Equals(dnsServer) ||
+                        remoteEp.Port != dnsPort)
+                    {
+                        error = "Beklenmeyen DNS yanıt kaynağı";
+                        return false;
+                    }
+
                     if (resp == null || resp.Length < 12)
                     {
                         error = "Kısa DNS yanıtı";
@@ -2357,6 +2675,12 @@ namespace SandDPI
                     if (resp[0] != tx0 || resp[1] != tx1)
                     {
                         error = "Geçersiz DNS işlem kimliği";
+                        return false;
+                    }
+
+                    if ((resp[2] & 0x80) == 0)
+                    {
+                        error = "Geçersiz DNS yanıt bayrağı";
                         return false;
                     }
 
@@ -2396,6 +2720,7 @@ namespace SandDPI
                         }
 
                         int rtype = (resp[pos] << 8) | resp[pos + 1];
+                        int rclass = (resp[pos + 2] << 8) | resp[pos + 3];
                         int rdlen = (resp[pos + 8] << 8) | resp[pos + 9];
                         pos += 10;
 
@@ -2404,7 +2729,7 @@ namespace SandDPI
                             break;
                         }
 
-                        if (rtype == 1 && rdlen == 4)
+                        if (rtype == 1 && rclass == 1 && rdlen == 4)
                         {
                             resolvedIp = string.Format("{0}.{1}.{2}.{3}", resp[pos], resp[pos + 1], resp[pos + 2], resp[pos + 3]);
                             return true;
@@ -2445,10 +2770,16 @@ namespace SandDPI
 
         private static byte[] BuildDnsQueryPacket(string domain, out byte tx0, out byte tx1)
         {
+            byte[] txBytes = new byte[2];
             lock (RngLock)
             {
-                tx0 = (byte)Rng.Next(1, 255);
-                tx1 = (byte)Rng.Next(1, 255);
+                CryptoRng.GetBytes(txBytes);
+            }
+            tx0 = txBytes[0];
+            tx1 = txBytes[1];
+            if (tx0 == 0 && tx1 == 0)
+            {
+                tx1 = 1;
             }
 
             string clean = domain.Trim().TrimEnd('.');
@@ -2541,6 +2872,7 @@ namespace SandDPI
                     return -1;
                 }
 
+                object sbLock = new object();
                 StringBuilder outSb = new StringBuilder();
                 StringBuilder errSb = new StringBuilder();
 
@@ -2548,22 +2880,28 @@ namespace SandDPI
                 {
                     if (e.Data == null)
                     {
-                        outDone.Set();
+                        try { outDone.Set(); } catch (ObjectDisposedException) { }
                     }
                     else
                     {
-                        outSb.AppendLine(e.Data);
+                        lock (sbLock)
+                        {
+                            outSb.AppendLine(e.Data);
+                        }
                     }
                 };
                 proc.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
                 {
                     if (e.Data == null)
                     {
-                        errDone.Set();
+                        try { errDone.Set(); } catch (ObjectDisposedException) { }
                     }
                     else
                     {
-                        errSb.AppendLine(e.Data);
+                        lock (sbLock)
+                        {
+                            errSb.AppendLine(e.Data);
+                        }
                     }
                 };
 
@@ -2573,14 +2911,26 @@ namespace SandDPI
                 if (!proc.WaitForExit(timeoutMs))
                 {
                     try { proc.Kill(); } catch { }
+                    try { proc.WaitForExit(1000); } catch { }
+                    try { proc.CancelOutputRead(); } catch { }
+                    try { proc.CancelErrorRead(); } catch { }
                     return -1;
                 }
 
-                outDone.Wait(500);
-                errDone.Wait(500);
+                if (!outDone.Wait(500))
+                {
+                    try { proc.CancelOutputRead(); } catch { }
+                }
+                if (!errDone.Wait(500))
+                {
+                    try { proc.CancelErrorRead(); } catch { }
+                }
 
-                stdout = outSb.ToString();
-                stderr = errSb.ToString();
+                lock (sbLock)
+                {
+                    stdout = outSb.ToString();
+                    stderr = errSb.ToString();
+                }
                 return proc.ExitCode;
             }
         }
@@ -3331,20 +3681,10 @@ namespace SandDPI
         {
             try
             {
-                if (((int)ServicePointManager.SecurityProtocol & 3072) == 0)
-                {
-                    ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
-                }
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
             }
             catch
             {
-                try
-                {
-                    ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
-                }
-                catch
-                {
-                }
             }
         }
 
@@ -3368,9 +3708,11 @@ namespace SandDPI
             EnsureTls12();
             Stopwatch sw = Stopwatch.StartNew();
 
+            HttpWebRequest req = null;
+            string connGroupName = null;
             try
             {
-                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req = (HttpWebRequest)WebRequest.Create(url);
                 req.Method = method;
                 req.Timeout = timeoutMs;
                 req.ReadWriteTimeout = timeoutMs;
@@ -3378,7 +3720,8 @@ namespace SandDPI
                 req.KeepAlive = false;
                 if (forceFreshConnection)
                 {
-                    req.ConnectionGroupName = Guid.NewGuid().ToString("N");
+                    connGroupName = Guid.NewGuid().ToString("N");
+                    req.ConnectionGroupName = connGroupName;
                 }
                 req.UserAgent = BrandName + "/" + CurrentVersion;
                 if (!string.IsNullOrEmpty(acceptHeader))
@@ -3468,9 +3811,35 @@ namespace SandDPI
                         {
                             if (stream != null)
                             {
-                                using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
+                                const int maxResponseBytes = 2 * 1024 * 1024;
+                                long maxBodyElapsedMs = Math.Max((long)timeoutMs * 2L, 10000L);
+                                using (MemoryStream ms = new MemoryStream())
                                 {
-                                    responseBody = reader.ReadToEnd();
+                                    byte[] buf = new byte[8192];
+                                    int n;
+                                    while ((n = stream.Read(buf, 0, buf.Length)) > 0)
+                                    {
+                                        if (sw.ElapsedMilliseconds > maxBodyElapsedMs)
+                                        {
+                                            throw new WebException("Zaman aşımı", WebExceptionStatus.Timeout);
+                                        }
+                                        int remaining = maxResponseBytes - (int)ms.Length;
+                                        if (remaining <= 0)
+                                        {
+                                            break;
+                                        }
+                                        int toWrite = n <= remaining ? n : remaining;
+                                        ms.Write(buf, 0, toWrite);
+                                        if (toWrite < n)
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    ms.Position = 0;
+                                    using (StreamReader reader = new StreamReader(ms, Encoding.UTF8, true))
+                                    {
+                                        responseBody = reader.ReadToEnd();
+                                    }
                                 }
                             }
                         }
@@ -3487,8 +3856,9 @@ namespace SandDPI
 
                 if (wex.Response != null)
                 {
-                    using (HttpWebResponse errResp = wex.Response as HttpWebResponse)
+                    using (WebResponse rawErrResp = wex.Response)
                     {
+                        HttpWebResponse errResp = rawErrResp as HttpWebResponse;
                         if (errResp != null)
                         {
                             statusCode = (int)errResp.StatusCode;
@@ -3508,6 +3878,13 @@ namespace SandDPI
                 elapsedMs = (int)sw.ElapsedMilliseconds;
                 errorMessage = ex.Message;
                 return false;
+            }
+            finally
+            {
+                if (!string.IsNullOrEmpty(connGroupName) && req != null)
+                {
+                    try { req.ServicePoint.CloseConnectionGroup(connGroupName); } catch { }
+                }
             }
         }
 
@@ -4098,7 +4475,7 @@ namespace SandDPI
                     return false;
                 }
 
-                using (RegistryKey backupRoot = Registry.CurrentUser.CreateSubKey(LatencyBackupRegPath))
+                using (RegistryKey backupRoot = Registry.LocalMachine.CreateSubKey(LatencyBackupRegPath))
                 {
                     if (backupRoot == null)
                     {
@@ -4106,11 +4483,19 @@ namespace SandDPI
                         return false;
                     }
 
-                    object alreadySaved = backupRoot.GetValue("BackupSaved");
-                    bool hasRootBackup = alreadySaved != null && Convert.ToInt32(alreadySaved) == 1;
+                    int alreadySavedVal;
+                    bool hasRootBackup = TryReadRegistryInt32(backupRoot, "BackupSaved", out alreadySavedVal) && alreadySavedVal == 1;
                     if (!hasRootBackup)
                     {
-                        BackupRegistryDword(mmKey, backupRoot, "NetworkThrottlingIndex");
+                        // Preserve original pre-tweak values if a legacy HKCU backup exists from an older version
+                        if (TryMigrateLegacyHkcuLatencyBackup(backupRoot))
+                        {
+                            hasRootBackup = true;
+                        }
+                        else
+                        {
+                            BackupRegistryDword(mmKey, backupRoot, "NetworkThrottlingIndex");
+                        }
                     }
 
                     mmKey.SetValue("NetworkThrottlingIndex", unchecked((int)0xFFFFFFFF), RegistryValueKind.DWord);
@@ -4135,8 +4520,8 @@ namespace SandDPI
                                     {
                                         if (nicBackup != null)
                                         {
-                                            object nicSaved = nicBackup.GetValue("BackupSaved");
-                                            if (nicSaved == null || Convert.ToInt32(nicSaved) != 1)
+                                            int nicSavedVal;
+                                            if (!TryReadRegistryInt32(nicBackup, "BackupSaved", out nicSavedVal) || nicSavedVal != 1)
                                             {
                                                 BackupRegistryDword(nicKey, nicBackup, "TcpAckFrequency");
                                                 BackupRegistryDword(nicKey, nicBackup, "TCPNoDelay");
@@ -4154,6 +4539,9 @@ namespace SandDPI
                     }
 
                     backupRoot.SetValue("BackupSaved", 1, RegistryValueKind.DWord);
+                    // Clean up any legacy HKCU backup once HKLM backup is safely committed
+                    TryDeleteRegistrySubKeyTree(Registry.CurrentUser, LatencyBackupRegPath);
+
                     message = string.Format(
                         "Windows ağ gecikme ince ayarı uygulandı ({0} etkin bağdaştırıcı optimize edildi, orijinal değerler yedeklendi).",
                         updatedNics);
@@ -4172,54 +4560,34 @@ namespace SandDPI
                     return false;
                 }
 
-                using (RegistryKey backupRoot = Registry.CurrentUser.OpenSubKey(LatencyBackupRegPath, false))
+                int restoredNics;
+                bool restoredFromBackup = TryRestoreLatencyFromBackupRoot(Registry.LocalMachine, mmKey, out restoredNics);
+                if (!restoredFromBackup)
                 {
-                    if (backupRoot != null)
-                    {
-                        RestoreRegistryDword(mmKey, backupRoot, "NetworkThrottlingIndex");
-
-                        int restoredNics = 0;
-                        using (RegistryKey ifacesBackup = backupRoot.OpenSubKey("Interfaces", false))
-                        {
-                            if (ifacesBackup != null)
-                            {
-                                string[] nicGuids = ifacesBackup.GetSubKeyNames();
-                                for (int i = 0; i < nicGuids.Length; i++)
-                                {
-                                    string guid = nicGuids[i];
-                                    using (RegistryKey nicBackup = ifacesBackup.OpenSubKey(guid, false))
-                                    using (RegistryKey nicKey = Registry.LocalMachine.OpenSubKey(TcpipInterfacesRegPath + "\\" + guid, true))
-                                    {
-                                        if (nicBackup != null && nicKey != null)
-                                        {
-                                            RestoreRegistryDword(nicKey, nicBackup, "TcpAckFrequency");
-                                            RestoreRegistryDword(nicKey, nicBackup, "TCPNoDelay");
-                                            restoredNics++;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        try
-                        {
-                            Registry.CurrentUser.DeleteSubKeyTree(LatencyBackupRegPath, false);
-                        }
-                        catch
-                        {
-                        }
-
-                        message = string.Format(
-                            "Orijinal Windows ağ ayarları yedekten geri yüklendi ({0} bağdaştırıcı).",
-                            restoredNics);
-                        return true;
-                    }
+                    // Fallback to legacy HKCU backup from older versions if HKLM backup is absent/incomplete
+                    restoredFromBackup = TryRestoreLatencyFromBackupRoot(Registry.CurrentUser, mmKey, out restoredNics);
                 }
 
-                // Fallback when no backup exists: reset tweaked values to Windows defaults
+                if (restoredFromBackup)
+                {
+                    // Backup handles are already closed before deleting both HKLM and legacy HKCU keys
+                    TryDeleteRegistrySubKeyTree(Registry.LocalMachine, LatencyBackupRegPath);
+                    TryDeleteRegistrySubKeyTree(Registry.CurrentUser, LatencyBackupRegPath);
+
+                    message = string.Format(
+                        "Orijinal Windows ağ ayarları yedekten geri yüklendi ({0} bağdaştırıcı).",
+                        restoredNics);
+                    return true;
+                }
+
+                // Clean up any partial/corrupt backup keys before falling back to Windows defaults
+                TryDeleteRegistrySubKeyTree(Registry.LocalMachine, LatencyBackupRegPath);
+                TryDeleteRegistrySubKeyTree(Registry.CurrentUser, LatencyBackupRegPath);
+
+                // Fallback when no valid backup exists: reset tweaked values to Windows defaults
                 bool changed = false;
-                object curNti = mmKey.GetValue("NetworkThrottlingIndex");
-                if (curNti != null && Convert.ToInt32(curNti) == -1)
+                int curNti;
+                if (TryReadRegistryInt32(mmKey, "NetworkThrottlingIndex", out curNti) && curNti == -1)
                 {
                     mmKey.SetValue("NetworkThrottlingIndex", 10, RegistryValueKind.DWord);
                     changed = true;
@@ -4254,15 +4622,262 @@ namespace SandDPI
             }
         }
 
+        private static bool TryRestoreLatencyFromBackupRoot(RegistryKey hiveRoot, RegistryKey mmKey, out int restoredNics)
+        {
+            restoredNics = 0;
+            using (RegistryKey backupRoot = hiveRoot.OpenSubKey(LatencyBackupRegPath, false))
+            {
+                if (backupRoot == null)
+                {
+                    return false;
+                }
+
+                int savedVal;
+                if (!TryReadRegistryInt32(backupRoot, "BackupSaved", out savedVal) || savedVal != 1)
+                {
+                    return false;
+                }
+
+                RestoreRegistryDword(mmKey, backupRoot, "NetworkThrottlingIndex");
+
+                using (RegistryKey ifacesBackup = backupRoot.OpenSubKey("Interfaces", false))
+                {
+                    if (ifacesBackup != null)
+                    {
+                        string[] nicGuids = ifacesBackup.GetSubKeyNames();
+                        for (int i = 0; i < nicGuids.Length; i++)
+                        {
+                            string guid = nicGuids[i];
+                            Guid parsedNicGuid;
+                            if (string.IsNullOrEmpty(guid) || !Guid.TryParse(guid, out parsedNicGuid))
+                            {
+                                continue;
+                            }
+                            string canonicalGuid = parsedNicGuid.ToString("B");
+                            using (RegistryKey nicBackup = ifacesBackup.OpenSubKey(guid, false))
+                            using (RegistryKey nicKey = Registry.LocalMachine.OpenSubKey(TcpipInterfacesRegPath + "\\" + canonicalGuid, true))
+                            {
+                                if (nicBackup != null && nicKey != null)
+                                {
+                                    RestoreRegistryDword(nicKey, nicBackup, "TcpAckFrequency");
+                                    RestoreRegistryDword(nicKey, nicBackup, "TCPNoDelay");
+                                    restoredNics++;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                return true;
+            }
+        }
+
+        private static bool TryMigrateLegacyHkcuLatencyBackup(RegistryKey hklmBackupRoot)
+        {
+            try
+            {
+                using (RegistryKey legacyRoot = Registry.CurrentUser.OpenSubKey(LatencyBackupRegPath, false))
+                {
+                    int savedVal;
+                    if (legacyRoot == null || !TryReadRegistryInt32(legacyRoot, "BackupSaved", out savedVal) || savedVal != 1)
+                    {
+                        return false;
+                    }
+
+                    CopyBackupDwordRecord(legacyRoot, hklmBackupRoot, "NetworkThrottlingIndex");
+
+                    using (RegistryKey legacyIfaces = legacyRoot.OpenSubKey("Interfaces", false))
+                    {
+                        if (legacyIfaces != null)
+                        {
+                            using (RegistryKey hklmIfaces = hklmBackupRoot.CreateSubKey("Interfaces"))
+                            {
+                                if (hklmIfaces != null)
+                                {
+                                    string[] nicGuids = legacyIfaces.GetSubKeyNames();
+                                    for (int i = 0; i < nicGuids.Length; i++)
+                                    {
+                                        string guid = nicGuids[i];
+                                        Guid parsedNicGuid;
+                                        if (string.IsNullOrEmpty(guid) || !Guid.TryParse(guid, out parsedNicGuid))
+                                        {
+                                            continue;
+                                        }
+                                        string canonicalGuid = parsedNicGuid.ToString("B");
+                                        using (RegistryKey legacyNic = legacyIfaces.OpenSubKey(guid, false))
+                                        using (RegistryKey hklmNic = hklmIfaces.CreateSubKey(canonicalGuid))
+                                        {
+                                            if (legacyNic != null && hklmNic != null)
+                                            {
+                                                CopyBackupDwordRecord(legacyNic, hklmNic, "TcpAckFrequency");
+                                                CopyBackupDwordRecord(legacyNic, hklmNic, "TCPNoDelay");
+                                                hklmNic.SetValue("BackupSaved", 1, RegistryValueKind.DWord);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    hklmBackupRoot.SetValue("BackupSaved", 1, RegistryValueKind.DWord);
+                    return true;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void CopyBackupDwordRecord(RegistryKey sourceBackup, RegistryKey destBackup, string valueName)
+        {
+            int existedVal;
+            if (!TryReadRegistryInt32(sourceBackup, valueName + "_Existed", out existedVal))
+            {
+                return;
+            }
+
+            if (existedVal == 1)
+            {
+                int origVal;
+                if (TryReadRegistryInt32(sourceBackup, valueName + "_Value", out origVal))
+                {
+                    destBackup.SetValue(valueName + "_Existed", 1, RegistryValueKind.DWord);
+                    destBackup.SetValue(valueName + "_Value", origVal, RegistryValueKind.DWord);
+                }
+            }
+            else if (existedVal == 0)
+            {
+                destBackup.SetValue(valueName + "_Existed", 0, RegistryValueKind.DWord);
+            }
+        }
+
+        private static bool ValidateLatencyBackupKey(RegistryKey backupKey, out bool hasValidSavedFlag)
+        {
+            hasValidSavedFlag = false;
+            try
+            {
+                backupKey.GetValueNames();
+                object savedObj = backupKey.GetValue("BackupSaved");
+                if (savedObj != null)
+                {
+                    int savedVal;
+                    if (!TryReadRegistryInt32(backupKey, "BackupSaved", out savedVal) || (savedVal != 0 && savedVal != 1))
+                    {
+                        return false;
+                    }
+                    hasValidSavedFlag = savedVal == 1;
+                }
+
+                string[] subKeys = backupKey.GetSubKeyNames();
+                if (subKeys != null)
+                {
+                    for (int s = 0; s < subKeys.Length; s++)
+                    {
+                        using (RegistryKey sub = backupKey.OpenSubKey(subKeys[s], false))
+                        {
+                            if (sub != null)
+                            {
+                                sub.GetValueNames();
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool TryReadRegistryInt32(RegistryKey key, string valueName, out int value)
+        {
+            value = 0;
+            if (key == null || string.IsNullOrEmpty(valueName))
+            {
+                return false;
+            }
+
+            try
+            {
+                object raw = key.GetValue(valueName);
+                if (raw == null)
+                {
+                    return false;
+                }
+
+                if (raw is int)
+                {
+                    value = (int)raw;
+                    return true;
+                }
+                if (raw is uint)
+                {
+                    value = unchecked((int)(uint)raw);
+                    return true;
+                }
+                if (raw is long)
+                {
+                    long l = (long)raw;
+                    if (l >= int.MinValue && l <= uint.MaxValue)
+                    {
+                        value = unchecked((int)l);
+                        return true;
+                    }
+                    return false;
+                }
+
+                string s = raw as string;
+                if (s != null)
+                {
+                    return int.TryParse(s.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
+                }
+
+                value = Convert.ToInt32(raw, CultureInfo.InvariantCulture);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool TryDeleteRegistrySubKeyTree(RegistryKey root, string subKeyPath)
+        {
+            if (root == null || string.IsNullOrEmpty(subKeyPath))
+            {
+                return false;
+            }
+
+            try
+            {
+                using (RegistryKey check = root.OpenSubKey(subKeyPath, false))
+                {
+                    if (check == null)
+                    {
+                        return false;
+                    }
+                }
+                root.DeleteSubKeyTree(subKeyPath, false);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static void BackupRegistryDword(RegistryKey sourceKey, RegistryKey backupKey, string valueName)
         {
-            object existing = sourceKey.GetValue(valueName);
-            if (existing != null)
+            int existingVal;
+            if (TryReadRegistryInt32(sourceKey, valueName, out existingVal))
             {
                 backupKey.SetValue(valueName + "_Existed", 1, RegistryValueKind.DWord);
-                backupKey.SetValue(valueName + "_Value", Convert.ToInt32(existing), RegistryValueKind.DWord);
+                backupKey.SetValue(valueName + "_Value", existingVal, RegistryValueKind.DWord);
             }
-            else
+            else if (sourceKey.GetValue(valueName) == null)
             {
                 backupKey.SetValue(valueName + "_Existed", 0, RegistryValueKind.DWord);
             }
@@ -4270,21 +4885,21 @@ namespace SandDPI
 
         private static void RestoreRegistryDword(RegistryKey targetKey, RegistryKey backupKey, string valueName)
         {
-            object existedObj = backupKey.GetValue(valueName + "_Existed");
-            if (existedObj == null)
+            int existedVal;
+            if (!TryReadRegistryInt32(backupKey, valueName + "_Existed", out existedVal))
             {
                 return;
             }
 
-            if (Convert.ToInt32(existedObj) == 1)
+            if (existedVal == 1)
             {
-                object origObj = backupKey.GetValue(valueName + "_Value");
-                if (origObj != null)
+                int origVal;
+                if (TryReadRegistryInt32(backupKey, valueName + "_Value", out origVal))
                 {
-                    targetKey.SetValue(valueName, Convert.ToInt32(origObj), RegistryValueKind.DWord);
+                    targetKey.SetValue(valueName, origVal, RegistryValueKind.DWord);
                 }
             }
-            else
+            else if (existedVal == 0)
             {
                 targetKey.DeleteValue(valueName, false);
             }

@@ -16,7 +16,8 @@ namespace SandDPI
 
         public string GetDisplayName(string lang)
         {
-            string label = (lang == "en" && !string.IsNullOrEmpty(NameEn)) ? NameEn : NameTr;
+            bool isEn = !string.IsNullOrEmpty(lang) && lang.StartsWith("en", StringComparison.OrdinalIgnoreCase);
+            string label = (isEn && !string.IsNullOrEmpty(NameEn)) ? NameEn : NameTr;
             if (string.IsNullOrEmpty(label))
             {
                 label = Id;
@@ -38,6 +39,10 @@ namespace SandDPI
     {
         public static string GetCountriesDirectory(string baseDirectory)
         {
+            if (string.IsNullOrEmpty(baseDirectory))
+            {
+                return Path.Combine("lists", "countries");
+            }
             return Path.Combine(Path.Combine(baseDirectory, "lists"), "countries");
         }
 
@@ -92,6 +97,12 @@ namespace SandDPI
         {
             try
             {
+                FileInfo fi = new FileInfo(filePath);
+                if (!fi.Exists || fi.Length > 10L * 1024L * 1024L)
+                {
+                    return null;
+                }
+
                 string fileNameNoExt = Path.GetFileNameWithoutExtension(filePath);
                 string id = fileNameNoExt;
                 string code = "";
@@ -113,7 +124,11 @@ namespace SandDPI
                         string meta = line.Substring(1).Trim();
                         if (meta.StartsWith("@id:", StringComparison.OrdinalIgnoreCase))
                         {
-                            id = meta.Substring(4).Trim();
+                            string parsedId = meta.Substring(4).Trim();
+                            if (!string.IsNullOrEmpty(parsedId))
+                            {
+                                id = parsedId;
+                            }
                         }
                         else if (meta.StartsWith("@code:", StringComparison.OrdinalIgnoreCase))
                         {

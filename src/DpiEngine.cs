@@ -380,7 +380,7 @@ namespace SandDPI
         private bool _splitAtMidSni = true;
         private bool _randomSplit = true;
         private bool _blockQuicInitial = true;
-        private bool _useDohProxy;
+        private volatile bool _useDohProxy;
         private bool _enableDohFailover = true;
         private bool _dynamicFakeTls = true;
         private bool _enableWhitelist = true;
@@ -538,6 +538,29 @@ namespace SandDPI
                     _drainingWorker = null;
                 }
 
+                // Clean up any stale worker/handle left behind if a previous PacketLoop exited unexpectedly on its own.
+                Thread staleWorker = _workerThread;
+                if (staleWorker != null)
+                {
+                    if (staleWorker.IsAlive && !staleWorker.Join(3000))
+                    {
+                        errorMessage = "Önceki DPI motoru iş parçacığı hâlâ kapanıyor. Lütfen birkaç saniye sonra tekrar deneyin.";
+                        return false;
+                    }
+                    _workerThread = null;
+                }
+
+                IntPtr staleHandle;
+                lock (_dohSendLock)
+                {
+                    staleHandle = _handle;
+                    _handle = NativeWinDivert.INVALID_HANDLE_VALUE;
+                }
+                if (staleHandle != IntPtr.Zero && staleHandle != NativeWinDivert.INVALID_HANDLE_VALUE)
+                {
+                    TryCloseWinDivertHandle(staleHandle);
+                }
+
                 DpiEngineConfig effective = config != null ? config : new DpiEngineConfig();
                 string dnsStr = string.IsNullOrEmpty(effective.DnsIpv4) ? "1.1.1.1" : effective.DnsIpv4.Trim();
                 ushort dnsPort = effective.DnsPort == 0 ? (ushort)53 : effective.DnsPort;
@@ -645,8 +668,13 @@ namespace SandDPI
                         string d = effective.InlineDomainList[i];
                         if (!string.IsNullOrEmpty(d))
                         {
-                            d = d.Trim().TrimStart('.').ToLowerInvariant();
-                            if (d.Length > 0 && !d.StartsWith("#"))
+                            int commentIdx = d.IndexOf('#');
+                            if (commentIdx >= 0)
+                            {
+                                d = d.Substring(0, commentIdx);
+                            }
+                            d = d.Trim().TrimStart('*').Trim('.').ToLowerInvariant();
+                            if (d.Length > 0)
                             {
                                 domainSet.Add(d);
                             }
@@ -715,6 +743,12 @@ namespace SandDPI
                         "WinDivert sürücü dosyaları bulunamadı ({0} veya {1} eksik).",
                         dllPath,
                         sysPath);
+                    return false;
+                }
+                if ((File.GetAttributes(dllPath) & FileAttributes.ReparsePoint) != 0 ||
+                    (File.GetAttributes(sysPath) & FileAttributes.ReparsePoint) != 0)
+                {
+                    errorMessage = "WinDivert sürücü dosyaları sembolik bağlantı (reparse point) olamaz.";
                     return false;
                 }
 
@@ -830,11 +864,30 @@ namespace SandDPI
                     _startTimeUtc = DateTime.UtcNow;
                 }
 
-                _workerThread = new Thread(PacketLoop);
-                _workerThread.Name = "RobloxDPI_WinDivertLoop";
-                _workerThread.IsBackground = true;
-                _workerThread.Priority = ThreadPriority.Highest;
-                _workerThread.Start();
+                try
+                {
+                    _workerThread = new Thread(PacketLoop);
+                    _workerThread.Name = "SandDPI_WinDivertLoop";
+                    _workerThread.IsBackground = true;
+                    _workerThread.Priority = ThreadPriority.Highest;
+                    _workerThread.Start();
+                }
+                catch (Exception ex)
+                {
+                    _isRunning = false;
+                    _workerThread = null;
+                    lock (_dohSendLock)
+                    {
+                        _handle = NativeWinDivert.INVALID_HANDLE_VALUE;
+                    }
+                    TryCloseWinDivertHandle(handle);
+                    lock (_stateLock)
+                    {
+                        _startTimeUtc = DateTime.MinValue;
+                    }
+                    errorMessage = string.Format("DPI iş parçacığı başlatılamadı: {0}", ex.Message);
+                    return false;
+                }
 
                 RaiseLog(string.Format(
                     "[MOTOR] Başlatıldı -> Mod: {0} | DNS: {1}:{2} | Mid-SNI: {3} | Dinamik-SNI: {4} | Sahte-TLS: {5} | Whitelist: {6} | IPv6-DNS: {7} | RTC: {8} | QUIC: {9} | DoH: {10} | DoH-Yedek: {11}",
@@ -1077,7 +1130,7 @@ namespace SandDPI
 
                 string cacheKey = line.Substring(0, sepIdx).Trim();
                 string b64 = line.Substring(sepIdx + 1).Trim();
-                if (string.IsNullOrEmpty(cacheKey) || cacheKey.Length > 512 || string.IsNullOrEmpty(b64))
+                if (string.IsNullOrEmpty(cacheKey) || cacheKey.Length > 512 || string.IsNullOrEmpty(b64) || b64.Length > 87340)
                 {
                     continue;
                 }
@@ -1111,11 +1164,19 @@ namespace SandDPI
                     continue;
                 }
 
-                string canonicalKey = BuildDnsCacheKey(respBytes);
-                if (!string.IsNullOrEmpty(canonicalKey))
+                // Require a valid DNS response packet (QR=1, RCODE=0) with a canonical Question key
+                if ((respBytes[2] & 0x80) == 0 || (respBytes[3] & 0x0F) != 0)
                 {
-                    cacheKey = canonicalKey;
+                    continue;
                 }
+
+                string canonicalKey = BuildDnsCacheKey(respBytes);
+                if (string.IsNullOrEmpty(canonicalKey) ||
+                    !string.Equals(canonicalKey, cacheKey, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                cacheKey = canonicalKey;
 
                 if (_dohCache.Count >= 2047 && !_dohCache.ContainsKey(cacheKey))
                 {
@@ -1161,13 +1222,16 @@ namespace SandDPI
 
         public void Dispose()
         {
-            if (_disposed)
+            lock (_lifecycleLock)
             {
-                return;
+                if (_disposed)
+                {
+                    return;
+                }
+                Stop();
+                ClearDohCache();
+                _disposed = true;
             }
-            Stop();
-            ClearDohCache();
-            _disposed = true;
         }
 
         private void PacketLoop()
@@ -2349,6 +2413,11 @@ namespace SandDPI
                 }
 
                 int lineLen = lineEnd - lineStart;
+                if (lineLen == 0)
+                {
+                    break;
+                }
+
                 if (lineLen >= LocationHttpPrefix.Length + HttpSchemeBytes.Length &&
                     StartsWithAsciiIgnoreCase(pkt, lineStart, lineLen, LocationHttpPrefix))
                 {
@@ -2365,7 +2434,11 @@ namespace SandDPI
                 }
 
                 pos = lineEnd;
-                while (pos < end && (pkt[pos] == (byte)'\r' || pkt[pos] == (byte)'\n'))
+                if (pos < end && pkt[pos] == (byte)'\r')
+                {
+                    pos++;
+                }
+                if (pos < end && pkt[pos] == (byte)'\n')
                 {
                     pos++;
                 }
@@ -2574,7 +2647,11 @@ namespace SandDPI
                 }
 
                 pos = lineEnd;
-                while (pos < end && (pkt[pos] == (byte)'\r' || pkt[pos] == (byte)'\n'))
+                if (pos < end && pkt[pos] == (byte)'\r')
+                {
+                    pos++;
+                }
+                if (pos < end && pkt[pos] == (byte)'\n')
                 {
                     pos++;
                 }
@@ -2790,7 +2867,7 @@ namespace SandDPI
         private static void RunScSilent(string arguments)
         {
             ProcessStartInfo psi = new ProcessStartInfo();
-            psi.FileName = "sc.exe";
+            psi.FileName = Path.Combine(Environment.SystemDirectory, "sc.exe");
             psi.Arguments = arguments;
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
@@ -2801,6 +2878,8 @@ namespace SandDPI
             {
                 if (p != null)
                 {
+                    p.BeginOutputReadLine();
+                    p.BeginErrorReadLine();
                     p.WaitForExit(2500);
                 }
             }
@@ -2862,7 +2941,7 @@ namespace SandDPI
         public static byte[] BuildFakeTlsClientHello(string sniHost, byte[] random32Bytes)
         {
             string effectiveHost = string.IsNullOrEmpty(sniHost) ? "www.w3.org" : sniHost.Trim();
-            if (effectiveHost.Length == 0)
+            if (effectiveHost.Length == 0 || effectiveHost.Length > 255)
             {
                 effectiveHost = "www.w3.org";
             }
@@ -3125,7 +3204,11 @@ namespace SandDPI
                 }
 
                 pos = lineEnd;
-                while (pos < end && (pkt[pos] == (byte)'\r' || pkt[pos] == (byte)'\n'))
+                if (pos < end && pkt[pos] == (byte)'\r')
+                {
+                    pos++;
+                }
+                if (pos < end && pkt[pos] == (byte)'\n')
                 {
                     pos++;
                 }
@@ -3308,7 +3391,7 @@ namespace SandDPI
                     return;
                 }
 
-                if (cacheKey != null && (responseBytes[3] & 0x0F) == 0)
+                if (cacheKey != null && (responseBytes[3] & 0x0F) == 0 && (responseBytes[2] & 0x02) == 0)
                 {
                     if (_dohCache.Count >= 2048)
                     {
@@ -3443,6 +3526,7 @@ namespace SandDPI
                 req.Method = "POST";
                 req.ContentType = "application/dns-message";
                 req.Accept = "application/dns-message";
+                req.AllowAutoRedirect = false;
                 req.Timeout = 2500;
                 req.ReadWriteTimeout = 2500;
                 req.KeepAlive = true;
@@ -3479,7 +3563,21 @@ namespace SandDPI
                                 }
                                 ms.Write(buf, 0, n);
                             }
-                            return ms.ToArray();
+                            byte[] data = ms.ToArray();
+                            if (data.Length < 12 || (data[2] & 0x80) == 0)
+                            {
+                                return null;
+                            }
+                            string expectedKey = BuildDnsCacheKey(dnsQueryBytes);
+                            if (!string.IsNullOrEmpty(expectedKey))
+                            {
+                                string actualKey = BuildDnsCacheKey(data);
+                                if (!string.Equals(expectedKey, actualKey, StringComparison.Ordinal))
+                                {
+                                    return null;
+                                }
+                            }
+                            return data;
                         }
                     }
                 }
@@ -3626,18 +3724,19 @@ namespace SandDPI
 
         internal static bool IsIpv6UdpDnsPacket(byte[] pkt, uint recvLen)
         {
-            if (pkt == null || recvLen < 48 || (pkt[0] >> 4) != 6)
+            if (pkt == null || recvLen < 48 || recvLen > (uint)pkt.Length || (pkt[0] >> 4) != 6)
             {
                 return false;
             }
 
+            int limit = (int)recvLen;
             byte nextHeader = pkt[6];
             int offset = 40;
-            for (int hop = 0; hop < 6 && offset < (int)recvLen; hop++)
+            for (int hop = 0; hop < 6 && offset < limit; hop++)
             {
                 if (nextHeader == 17)
                 {
-                    if (offset + 8 > (int)recvLen)
+                    if (offset + 8 > limit)
                     {
                         return false;
                     }
@@ -3646,7 +3745,7 @@ namespace SandDPI
 
                 if (nextHeader == 0 || nextHeader == 43 || nextHeader == 60)
                 {
-                    if (offset + 2 > (int)recvLen)
+                    if (offset + 2 > limit)
                     {
                         return false;
                     }
@@ -3656,7 +3755,7 @@ namespace SandDPI
                 }
                 else if (nextHeader == 44)
                 {
-                    if (offset + 8 > (int)recvLen)
+                    if (offset + 8 > limit)
                     {
                         return false;
                     }
@@ -3670,7 +3769,7 @@ namespace SandDPI
                 }
                 else if (nextHeader == 51)
                 {
-                    if (offset + 2 > (int)recvLen)
+                    if (offset + 2 > limit)
                     {
                         return false;
                     }
@@ -3748,6 +3847,11 @@ namespace SandDPI
         internal static bool IsDohBootstrapDnsQuery(byte[] pkt, int dnsOffset, int dnsLen, string lowerHost)
         {
             if (string.IsNullOrEmpty(lowerHost) || pkt == null || dnsOffset < 0 || dnsLen < 17 || dnsOffset > pkt.Length || dnsLen > pkt.Length - dnsOffset)
+            {
+                return false;
+            }
+
+            if (ReadUInt16BE(pkt, dnsOffset + 4) != 1)
             {
                 return false;
             }
@@ -3841,7 +3945,7 @@ namespace SandDPI
                     pos += 2;
                     return true;
                 }
-                if ((b & 0xC0) != 0)
+                if ((b & 0xC0) != 0 || pos + 1 + b > end)
                 {
                     return false;
                 }

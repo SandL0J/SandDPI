@@ -6,7 +6,7 @@ namespace SandDPI
 {
     public static class L
     {
-        private static string _currentLanguage = "tr";
+        private static volatile string _currentLanguage = "tr";
 
         private static readonly Dictionary<string, string> TrStrings = CreateTrStrings();
         private static readonly Dictionary<string, string> EnStrings = CreateEnStrings();
@@ -596,6 +596,8 @@ namespace SandDPI
             d["dlg.profile.imported_with_domains"] = "Profil ve alan adı listesi başarıyla içe aktarıldı ve kaydedildi.";
             d["dlg.profile.imported"] = "Profil başarıyla içe aktarıldı.";
             d["dlg.profile.import_err_fmt"] = "Profil içe aktarılamadı:\n{0}";
+            d["dlg.profile.too_large"] = "Profil dosyası çok büyük (en fazla 1 MB desteklenir).";
+            d["log.autostart_retry"] = "[OTO-BAŞLAT] Açılış sonrası otomatik yeniden deneniyor...";
 
             d["dlg.domains.read_err_fmt"] = "{0} okunamadı:\n{1}";
             d["dlg.domains.save_err_fmt"] = "Liste kaydedilemedi:\n{0}";
@@ -1172,6 +1174,8 @@ namespace SandDPI
             d["dlg.profile.imported_with_domains"] = "Profile and domain list imported and saved successfully.";
             d["dlg.profile.imported"] = "Profile imported successfully.";
             d["dlg.profile.import_err_fmt"] = "Failed to import profile:\n{0}";
+            d["dlg.profile.too_large"] = "Profile file is too large (maximum 1 MB supported).";
+            d["log.autostart_retry"] = "[AUTO-START] Retrying engine startup after boot...";
 
             d["dlg.domains.read_err_fmt"] = "Failed to read {0}:\n{1}";
             d["dlg.domains.save_err_fmt"] = "Failed to save list:\n{0}";

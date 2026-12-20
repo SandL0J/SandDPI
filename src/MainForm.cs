@@ -10,6 +10,8 @@ using System.Media;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -153,21 +155,27 @@ namespace SandDPI
         };
 
         [DllImport("dwmapi.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
         [DllImport("user32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
 
         [DllImport("user32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
         [DllImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern IntPtr GetForegroundWindow();
 
         [DllImport("user32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
         [DllImport("user32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern bool ChangeWindowMessageFilterEx(IntPtr hWnd, uint msg, uint action, IntPtr changeFilterStruct);
 
         private static readonly Regex UsersPathRegex = new Regex(@"[A-Za-z]:\\Users\\[^\\\r\n\s]+", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -222,7 +230,7 @@ namespace SandDPI
         private bool _autoTuneRunning;
         private bool _dnsActionRunning;
         private bool _diagRunning;
-        private bool _strategyRunning;
+        private volatile bool _strategyRunning;
         private volatile bool _strategyCancelRequested;
         private bool _updateCheckRunning;
         private bool _visualRunning;
@@ -455,7 +463,7 @@ namespace SandDPI
             _whitelistPath = ResolveListPath("exclude_whitelist.txt");
             _turkeyBlacklistPath = ResolveListPath("turkiye_genel_blacklist.txt");
             _settingsJsonPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, SettingsFileName);
-            _dohCachePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, DohCacheFileName);
+            _dohCachePath = ResolveSecureAdminDohCachePath();
             _currentNetFingerprint = SafeGetNetworkFingerprint();
 
             InitializeWindow();
@@ -703,7 +711,7 @@ namespace SandDPI
 
         private void HandleOverlayHotkeyToggle()
         {
-            if (_chkMiniOverlay == null)
+            if (_chkMiniOverlay == null || _isShuttingDown || this.IsDisposed)
             {
                 return;
             }
@@ -3808,7 +3816,10 @@ namespace SandDPI
                     {
                         Directory.CreateDirectory(cdir);
                     }
-                    Process.Start("explorer.exe", "\"" + cdir + "\"");
+                    string explorerPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+                    using (Process proc = Process.Start(explorerPath, "\"" + cdir + "\""))
+                    {
+                    }
                 }
                 catch
                 {
@@ -4248,6 +4259,7 @@ namespace SandDPI
                 return;
             }
             _isShuttingDown = true;
+            _strategyCancelRequested = true;
             Interlocked.Increment(ref _reconnectProbeToken);
             UnsubscribeNetworkWatchdog();
             UnregisterGlobalHotkey();
@@ -4273,12 +4285,17 @@ namespace SandDPI
 
             try
             {
-                TryExportWarmDohCache();
-                if (_engine.IsRunning)
+                if (_engine != null)
                 {
-                    _engine.Stop();
+                    _engine.OnLog -= Engine_OnLog;
+                    _engine.OnSniDetected -= Engine_OnSniDetected;
+                    TryExportWarmDohCache();
+                    if (_engine.IsRunning)
+                    {
+                        _engine.Stop();
+                    }
+                    _engine.Dispose();
                 }
-                _engine.Dispose();
             }
             catch
             {
@@ -4305,6 +4322,7 @@ namespace SandDPI
                 if (_notifyIcon != null)
                 {
                     _notifyIcon.Visible = false;
+                    _notifyIcon.ContextMenuStrip = null;
                     _notifyIcon.Dispose();
                     _notifyIcon = null;
                 }
@@ -4328,6 +4346,10 @@ namespace SandDPI
 
         private void ShowFromTray()
         {
+            if (_isShuttingDown || this.IsDisposed)
+            {
+                return;
+            }
             this.ShowInTaskbar = true;
             this.Opacity = 1.0;
             if (!this.Visible)
@@ -4930,7 +4952,7 @@ namespace SandDPI
 
         private void RestartEngineQuick()
         {
-            if (_strategyRunning)
+            if (_strategyRunning || _isShuttingDown)
             {
                 return;
             }
@@ -5087,11 +5109,72 @@ namespace SandDPI
             TriggerBackgroundCdnPing();
         }
 
+        private static string ResolveSecureAdminDohCachePath()
+        {
+            try
+            {
+                string programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+                if (string.IsNullOrEmpty(programData))
+                {
+                    return null;
+                }
+
+                DirectorySecurity dirSec = new DirectorySecurity();
+                dirSec.SetAccessRuleProtection(true, false);
+                dirSec.AddAccessRule(new FileSystemAccessRule(
+                    new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                    FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None,
+                    AccessControlType.Allow));
+                dirSec.AddAccessRule(new FileSystemAccessRule(
+                    new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                    FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None,
+                    AccessControlType.Allow));
+
+                string appRoot = Path.Combine(programData, "SandDPI");
+                if (!Directory.Exists(appRoot))
+                {
+                    Directory.CreateDirectory(appRoot, dirSec);
+                }
+                if ((new DirectoryInfo(appRoot).Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    return null;
+                }
+                Directory.SetAccessControl(appRoot, dirSec);
+
+                string cacheDir = Path.Combine(appRoot, "Cache");
+                if (!Directory.Exists(cacheDir))
+                {
+                    Directory.CreateDirectory(cacheDir, dirSec);
+                }
+                if ((new DirectoryInfo(cacheDir).Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    return null;
+                }
+                Directory.SetAccessControl(cacheDir, dirSec);
+
+                return Path.Combine(cacheDir, DohCacheFileName);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         private void TryImportWarmDohCache()
         {
             try
             {
                 if (string.IsNullOrEmpty(_dohCachePath) || !File.Exists(_dohCachePath))
+                {
+                    return;
+                }
+
+                FileInfo cacheInfo = new FileInfo(_dohCachePath);
+                if ((cacheInfo.Attributes & FileAttributes.ReparsePoint) != 0 || cacheInfo.Length > 256 * 1024)
                 {
                     return;
                 }
@@ -5130,6 +5213,11 @@ namespace SandDPI
         {
             try
             {
+                if (string.IsNullOrEmpty(_dohCachePath))
+                {
+                    return;
+                }
+
                 List<string> entries = _engine.ExportDohCacheEntries(32);
                 bool hasEntries = entries != null && entries.Count > 0;
                 if (!hasEntries && !_dohUsedInSession)
@@ -5137,13 +5225,20 @@ namespace SandDPI
                     return;
                 }
 
+                if (File.Exists(_dohCachePath) &&
+                    (new FileInfo(_dohCachePath).Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    return;
+                }
+
                 if (hasEntries)
                 {
-                    File.WriteAllLines(_dohCachePath, entries.ToArray(), new UTF8Encoding(false));
+                    string content = string.Join(Environment.NewLine, entries.ToArray()) + Environment.NewLine;
+                    WriteFileAtomicUtf8(_dohCachePath, content);
                 }
                 else if (File.Exists(_dohCachePath))
                 {
-                    File.WriteAllText(_dohCachePath, string.Empty, new UTF8Encoding(false));
+                    WriteFileAtomicUtf8(_dohCachePath, string.Empty);
                 }
             }
             catch
@@ -6075,7 +6170,7 @@ namespace SandDPI
                     {
                         _notifyIcon.ShowBalloonTip(
                             3500,
-                            "SandDPI — Yüksek Ping Uyarısı",
+                            L.T("tray.tip.high_ping_title", "SandDPI — Yüksek Ping Uyarısı"),
                             advice,
                             ToolTipIcon.Warning);
                     }
@@ -6285,11 +6380,11 @@ namespace SandDPI
                             retrans);
                         if (jitterMs.HasValue)
                         {
-                            _toolTip.SetToolTip(_lblPingSub, string.Format("{0} | Jitter: {1} ms", _lblPingSub.Text, jitterMs.Value));
+                            SetToolTipIfChanged(_lblPingSub, string.Format("{0} | Jitter: {1} ms", _lblPingSub.Text, jitterMs.Value));
                         }
                         else
                         {
-                            _toolTip.SetToolTip(_lblPingSub, _lblPingSub.Text);
+                            SetToolTipIfChanged(_lblPingSub, _lblPingSub.Text);
                         }
 
                         UpdateTrayInfoItems();
@@ -6313,6 +6408,8 @@ namespace SandDPI
                     _lastWarnedRobloxServerIp = null;
                     UpdateSniSubtitleLabel();
                     UpdateTrayInfoItems();
+                    SyncCompactViewLabels();
+                    SyncMiniOverlay();
                 }
                 return;
             }
@@ -7194,28 +7291,33 @@ namespace SandDPI
                         if (res.Success)
                         {
                             _isInitializing = true;
-
-                            int profIdx = FindProfileComboIndex(res.RecommendedMode);
-                            if (profIdx >= 0 && _cboProfile.SelectedIndex != profIdx)
+                            try
                             {
-                                _cboProfile.SelectedIndex = profIdx;
-                            }
-                            if (res.RecommendedMode == DpiMode.FilteredRobloxDiscord)
-                            {
-                                SelectScopeById("roblox_discord");
-                            }
+                                int profIdx = FindProfileComboIndex(res.RecommendedMode);
+                                if (profIdx >= 0 && _cboProfile.SelectedIndex != profIdx)
+                                {
+                                    _cboProfile.SelectedIndex = profIdx;
+                                }
+                                if (res.RecommendedMode == DpiMode.FilteredRobloxDiscord)
+                                {
+                                    SelectScopeById("roblox_discord");
+                                }
 
-                            int dnsIdx = SelectDnsOptionFromStrategy(
-                                res.RecommendedDnsEndpoint,
-                                res.RecommendedUseDohProxy,
-                                res.RecommendedDohEndpointUrl);
-                            if (dnsIdx >= 0 && _cboDns.SelectedIndex != dnsIdx)
-                            {
-                                _cboDns.SelectedIndex = dnsIdx;
-                            }
+                                int dnsIdx = SelectDnsOptionFromStrategy(
+                                    res.RecommendedDnsEndpoint,
+                                    res.RecommendedUseDohProxy,
+                                    res.RecommendedDohEndpointUrl);
+                                if (dnsIdx >= 0 && _cboDns.SelectedIndex != dnsIdx)
+                                {
+                                    _cboDns.SelectedIndex = dnsIdx;
+                                }
 
-                            _chkBlockQuic.Checked = res.RecommendedBlockQuicInitial;
-                            _isInitializing = false;
+                                _chkBlockQuic.Checked = res.RecommendedBlockQuicInitial;
+                            }
+                            finally
+                            {
+                                _isInitializing = false;
+                            }
 
                             SavePreferences();
                             SyncTraySelectionMenus();
@@ -7813,7 +7915,8 @@ namespace SandDPI
                             {
                                 bool hasZipAsset = !string.IsNullOrEmpty(res.DownloadUrl) &&
                                                    res.DownloadUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase) &&
-                                                   res.DownloadUrl.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
+                                                   res.DownloadUrl.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
+                                                   !string.IsNullOrEmpty(res.ExpectedSha256);
 
                                 if (hasZipAsset)
                                 {
@@ -7829,7 +7932,7 @@ namespace SandDPI
 
                                     if (dr == DialogResult.Yes)
                                     {
-                                        DownloadAndApplyUpdateAsync(res.DownloadUrl, res.LatestVersion);
+                                        DownloadAndApplyUpdateAsync(res.DownloadUrl, res.LatestVersion, res.ExpectedSha256);
                                     }
                                 }
                                 else
@@ -7843,11 +7946,18 @@ namespace SandDPI
                                     if (dr == DialogResult.Yes)
                                     {
                                         string targetUrl = !string.IsNullOrEmpty(res.ReleaseUrl) ? res.ReleaseUrl : res.DownloadUrl;
-                                        if (!string.IsNullOrEmpty(targetUrl) && targetUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                                        Uri parsedUri;
+                                        if (!string.IsNullOrEmpty(targetUrl) &&
+                                            Uri.TryCreate(targetUrl, UriKind.Absolute, out parsedUri) &&
+                                            string.Equals(parsedUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
+                                            (string.Equals(parsedUri.Host, "github.com", StringComparison.OrdinalIgnoreCase) ||
+                                             parsedUri.Host.EndsWith(".github.com", StringComparison.OrdinalIgnoreCase)))
                                         {
                                             try
                                             {
-                                                Process.Start(new ProcessStartInfo(targetUrl) { UseShellExecute = true });
+                                                using (Process proc = Process.Start(new ProcessStartInfo(parsedUri.AbsoluteUri) { UseShellExecute = true }))
+                                                {
+                                                }
                                             }
                                             catch
                                             {
@@ -7877,7 +7987,7 @@ namespace SandDPI
             });
         }
 
-        private void DownloadAndApplyUpdateAsync(string downloadUrl, string latestVersion)
+        private void DownloadAndApplyUpdateAsync(string downloadUrl, string latestVersion, string expectedSha256)
         {
             if (_updateCheckRunning || string.IsNullOrEmpty(downloadUrl))
             {
@@ -7925,7 +8035,7 @@ namespace SandDPI
                 string err = null;
                 try
                 {
-                    Task<UpdateDownloadResult> dlTask = AutoUpdater.DownloadAndStageUpdateAsync(downloadUrl, null, onProgress);
+                    Task<UpdateDownloadResult> dlTask = AutoUpdater.DownloadAndStageUpdateAsync(downloadUrl, expectedSha256, onProgress);
                     dlRes = dlTask.GetAwaiter().GetResult();
                 }
                 catch (Exception ex)
@@ -7973,6 +8083,7 @@ namespace SandDPI
                         {
                             TryExportWarmDohCache();
                             _engine.Stop();
+                            UpdateRunningVisualState(false);
                         }
 
                         string launchErr;
@@ -7995,10 +8106,7 @@ namespace SandDPI
                             return;
                         }
 
-                        if (_notifyIcon != null)
-                        {
-                            _notifyIcon.Visible = false;
-                        }
+                        ShutdownAndCleanup();
                         Application.Exit();
                     }));
                 }
@@ -8178,39 +8286,77 @@ namespace SandDPI
 
                 try
                 {
-                    string json = File.ReadAllText(ofd.FileName, Encoding.UTF8);
-                    _isInitializing = true;
-                    _pendingCompactMode = _isCompactMode;
-                    ApplyJsonSettings(json);
-
-                    List<string> importedDomains;
-                    bool savedImportedDomains = false;
-                    if (TryParseJsonStringArray(json, "Domains", out importedDomains) && importedDomains.Count > 0)
+                    FileInfo profileInfo = new FileInfo(ofd.FileName);
+                    if (!profileInfo.Exists || profileInfo.Length > 1024 * 1024)
                     {
-                        if (_editingWhitelist)
-                        {
-                            _editingWhitelist = false;
-                            UpdateEditorModeButtons();
-                        }
-                        string normalizedDomains = string.Join(Environment.NewLine, importedDomains.ToArray()) + Environment.NewLine;
-                        _txtDomainList.Text = normalizedDomains;
-                        UpdateDomainCountLabel();
+                        MessageBox.Show(
+                            this,
+                            L.T("dlg.profile.too_large", "Profil dosyası çok büyük (en fazla 1 MB desteklenir)."),
+                            L.T("dlg.profile.import_title", "Profil Dosyası İçe Aktar"),
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Warning);
+                        return;
+                    }
 
-                        try
+                    string json = File.ReadAllText(ofd.FileName, Encoding.UTF8);
+                    string trimmedJson = json != null ? json.Trim() : string.Empty;
+                    if (trimmedJson.Length < 2 || trimmedJson[0] != '{' || trimmedJson[trimmedJson.Length - 1] != '}')
+                    {
+                        throw new InvalidDataException("Geçersiz JSON profil dosyası.");
+                    }
+
+                    bool savedImportedDomains = false;
+                    _isInitializing = true;
+                    try
+                    {
+                        _pendingCompactMode = _isCompactMode;
+                        ApplyJsonSettings(trimmedJson);
+
+                        List<string> importedDomains;
+                        if (TryParseJsonStringArray(trimmedJson, "Domains", out importedDomains) && importedDomains.Count > 0)
                         {
-                            string listDir = Path.GetDirectoryName(_blacklistPath);
-                            if (!string.IsNullOrEmpty(listDir) && !Directory.Exists(listDir))
+                            List<string> cleanDomains = new List<string>(importedDomains.Count);
+                            HashSet<string> seenDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            for (int i = 0; i < importedDomains.Count; i++)
                             {
-                                Directory.CreateDirectory(listDir);
+                                string cleaned = NetworkTools.ExtractCleanDomainFromInput(importedDomains[i]);
+                                if (!string.IsNullOrEmpty(cleaned) && seenDomains.Add(cleaned))
+                                {
+                                    cleanDomains.Add(cleaned);
+                                }
                             }
-                            File.WriteAllText(_blacklistPath, normalizedDomains, new UTF8Encoding(false));
-                            savedImportedDomains = true;
-                        }
-                        catch
-                        {
+
+                            if (cleanDomains.Count > 0)
+                            {
+                                if (_editingWhitelist)
+                                {
+                                    _editingWhitelist = false;
+                                    UpdateEditorModeButtons();
+                                }
+                                string normalizedDomains = string.Join(Environment.NewLine, cleanDomains.ToArray()) + Environment.NewLine;
+                                _txtDomainList.Text = normalizedDomains;
+                                UpdateDomainCountLabel();
+
+                                try
+                                {
+                                    string listDir = Path.GetDirectoryName(_blacklistPath);
+                                    if (!string.IsNullOrEmpty(listDir) && !Directory.Exists(listDir))
+                                    {
+                                        Directory.CreateDirectory(listDir);
+                                    }
+                                    File.WriteAllText(_blacklistPath, normalizedDomains, new UTF8Encoding(false));
+                                    savedImportedDomains = true;
+                                }
+                                catch
+                                {
+                                }
+                            }
                         }
                     }
-                    _isInitializing = false;
+                    finally
+                    {
+                        _isInitializing = false;
+                    }
 
                     if (_pendingCompactMode != _isCompactMode)
                     {
@@ -8536,7 +8682,9 @@ namespace SandDPI
                         MessageBoxButtons.OK,
                         MessageBoxIcon.Information);
                 }
-                else if (_engine.IsRunning && GetSelectedMode() == DpiMode.FilteredRobloxDiscord)
+                else if (_engine.IsRunning &&
+                         (GetSelectedMode() == DpiMode.FilteredRobloxDiscord ||
+                          string.Equals(GetSelectedScopeId(), "custom_list", StringComparison.OrdinalIgnoreCase)))
                 {
                     _engine.ReloadBlacklist(_blacklistPath);
                     MessageBox.Show(
@@ -8716,8 +8864,14 @@ namespace SandDPI
             if (!ok)
             {
                 _isInitializing = true;
-                _chkAutoStart.Checked = !wantEnable;
-                _isInitializing = false;
+                try
+                {
+                    _chkAutoStart.Checked = !wantEnable;
+                }
+                finally
+                {
+                    _isInitializing = false;
+                }
 
                 string errMsg = SanitizeText(string.IsNullOrEmpty(error) ? L.T("dlg.autostart.task_err", "Görev Zamanlayıcı güncellenemedi.") : error);
                 QueueLog("[HATA] Otomatik başlatma ayarı değiştirilemedi: " + errMsg);
@@ -8941,6 +9095,12 @@ namespace SandDPI
                     return;
                 }
 
+                FileInfo settingsInfo = new FileInfo(_settingsJsonPath);
+                if (settingsInfo.Length > 2 * 1024 * 1024)
+                {
+                    return;
+                }
+
                 string json = File.ReadAllText(_settingsJsonPath, Encoding.UTF8);
                 if (string.IsNullOrEmpty(json))
                 {
@@ -9056,10 +9216,19 @@ namespace SandDPI
             }
 
             _networkProfiles.Clear();
-            MatchCollection entryMatches = Regex.Matches(
-                objBlock,
-                "\"([A-Za-z0-9_-]+)\"\\s*:\\s*\\{([^}]*)\\}",
-                RegexOptions.Singleline);
+            MatchCollection entryMatches;
+            try
+            {
+                entryMatches = Regex.Matches(
+                    objBlock,
+                    "\"([A-Za-z0-9_-]+)\"\\s*:\\s*\\{([^}]*)\\}",
+                    RegexOptions.Singleline,
+                    JsonRegexTimeout);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return;
+            }
 
             for (int i = 0; i < entryMatches.Count && _networkProfiles.Count < MaxNetworkProfiles; i++)
             {
@@ -9183,7 +9352,19 @@ namespace SandDPI
         private static bool TryExtractJsonObjectBlock(string json, string key, out string innerBlock)
         {
             innerBlock = string.Empty;
-            Match m = Regex.Match(json, "\"" + Regex.Escape(key) + "\"\\s*:\\s*\\{", RegexOptions.IgnoreCase);
+            if (string.IsNullOrEmpty(json) || string.IsNullOrEmpty(key))
+            {
+                return false;
+            }
+            Match m;
+            try
+            {
+                m = Regex.Match(json, "\"" + Regex.Escape(key) + "\"\\s*:\\s*\\{", RegexOptions.IgnoreCase, JsonRegexTimeout);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return false;
+            }
             if (!m.Success)
             {
                 return false;
@@ -9236,12 +9417,44 @@ namespace SandDPI
             return false;
         }
 
+        private static void WriteFileAtomicUtf8(string targetPath, string content)
+        {
+            UTF8Encoding utf8NoBom = new UTF8Encoding(false);
+            string tmpPath = targetPath + ".tmp";
+            try
+            {
+                File.WriteAllText(tmpPath, content ?? string.Empty, utf8NoBom);
+                if (File.Exists(targetPath))
+                {
+                    File.Replace(tmpPath, targetPath, null, true);
+                }
+                else
+                {
+                    File.Move(tmpPath, targetPath);
+                }
+            }
+            catch
+            {
+                try
+                {
+                    if (File.Exists(tmpPath))
+                    {
+                        File.Delete(tmpPath);
+                    }
+                }
+                catch
+                {
+                }
+                File.WriteAllText(targetPath, content ?? string.Empty, utf8NoBom);
+            }
+        }
+
         private void SaveSettingsJson()
         {
             try
             {
                 string json = BuildSettingsJsonText(null);
-                File.WriteAllText(_settingsJsonPath, json, new UTF8Encoding(false));
+                WriteFileAtomicUtf8(_settingsJsonPath, json);
             }
             catch
             {
@@ -9390,33 +9603,59 @@ namespace SandDPI
             return sb.ToString();
         }
 
+        private static readonly TimeSpan JsonRegexTimeout = TimeSpan.FromSeconds(1);
+
         private static bool TryParseJsonInt(string json, string key, out int value)
         {
             value = 0;
-            Match m = Regex.Match(
-                json,
-                "\"" + Regex.Escape(key) + "\"\\s*:\\s*(-?\\d+)",
-                RegexOptions.IgnoreCase);
-            if (!m.Success)
+            if (string.IsNullOrEmpty(json) || string.IsNullOrEmpty(key))
             {
                 return false;
             }
-            return int.TryParse(m.Groups[1].Value, out value);
+            try
+            {
+                Match m = Regex.Match(
+                    json,
+                    "\"" + Regex.Escape(key) + "\"\\s*:\\s*(-?\\d+)",
+                    RegexOptions.IgnoreCase,
+                    JsonRegexTimeout);
+                if (!m.Success)
+                {
+                    return false;
+                }
+                return int.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return false;
+            }
         }
 
         private static bool TryParseJsonBool(string json, string key, out bool value)
         {
             value = false;
-            Match m = Regex.Match(
-                json,
-                "\"" + Regex.Escape(key) + "\"\\s*:\\s*(true|false)",
-                RegexOptions.IgnoreCase);
-            if (!m.Success)
+            if (string.IsNullOrEmpty(json) || string.IsNullOrEmpty(key))
             {
                 return false;
             }
-            value = string.Equals(m.Groups[1].Value, "true", StringComparison.OrdinalIgnoreCase);
-            return true;
+            try
+            {
+                Match m = Regex.Match(
+                    json,
+                    "\"" + Regex.Escape(key) + "\"\\s*:\\s*(true|false)",
+                    RegexOptions.IgnoreCase,
+                    JsonRegexTimeout);
+                if (!m.Success)
+                {
+                    return false;
+                }
+                value = string.Equals(m.Groups[1].Value, "true", StringComparison.OrdinalIgnoreCase);
+                return true;
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return false;
+            }
         }
 
         private static bool TryParseJsonString(string json, string key, out string value)
@@ -9426,16 +9665,24 @@ namespace SandDPI
             {
                 return false;
             }
-            Match m = Regex.Match(
-                json,
-                "\"" + Regex.Escape(key) + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"",
-                RegexOptions.IgnoreCase);
-            if (!m.Success)
+            try
+            {
+                Match m = Regex.Match(
+                    json,
+                    "\"" + Regex.Escape(key) + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"",
+                    RegexOptions.IgnoreCase,
+                    JsonRegexTimeout);
+                if (!m.Success)
+                {
+                    return false;
+                }
+                value = UnescapeJsonString(m.Groups[1].Value);
+                return true;
+            }
+            catch (RegexMatchTimeoutException)
             {
                 return false;
             }
-            value = UnescapeJsonString(m.Groups[1].Value);
-            return true;
         }
 
         private static bool TryParseJsonStringArray(string json, string key, out List<string> items)
@@ -9446,10 +9693,19 @@ namespace SandDPI
                 return false;
             }
 
-            Match m = Regex.Match(
-                json,
-                "\"" + Regex.Escape(key) + "\"\\s*:\\s*\\[",
-                RegexOptions.IgnoreCase);
+            Match m;
+            try
+            {
+                m = Regex.Match(
+                    json,
+                    "\"" + Regex.Escape(key) + "\"\\s*:\\s*\\[",
+                    RegexOptions.IgnoreCase,
+                    JsonRegexTimeout);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return false;
+            }
             if (!m.Success)
             {
                 return false;
@@ -9506,16 +9762,23 @@ namespace SandDPI
             }
 
             string arrayBody = json.Substring(startIdx, endIdx - startIdx);
-            MatchCollection elemMatches = Regex.Matches(arrayBody, "\"((?:\\\\.|[^\"\\\\])*)\"");
-            for (int i = 0; i < elemMatches.Count; i++)
+            try
             {
-                string item = UnescapeJsonString(elemMatches[i].Groups[1].Value).Trim();
-                if (!string.IsNullOrEmpty(item))
+                MatchCollection elemMatches = Regex.Matches(arrayBody, "\"((?:\\\\.|[^\"\\\\])*)\"", RegexOptions.None, JsonRegexTimeout);
+                for (int i = 0; i < elemMatches.Count; i++)
                 {
-                    items.Add(item);
+                    string item = UnescapeJsonString(elemMatches[i].Groups[1].Value).Trim();
+                    if (!string.IsNullOrEmpty(item))
+                    {
+                        items.Add(item);
+                    }
                 }
+                return true;
             }
-            return true;
+            catch (RegexMatchTimeoutException)
+            {
+                return false;
+            }
         }
 
         protected override void Dispose(bool disposing)
@@ -9530,26 +9793,32 @@ namespace SandDPI
                 if (_trayMenu != null)
                 {
                     _trayMenu.Dispose();
+                    _trayMenu = null;
                 }
                 if (_uiTimer != null)
                 {
                     _uiTimer.Dispose();
+                    _uiTimer = null;
                 }
                 if (_pingTimer != null)
                 {
                     _pingTimer.Dispose();
+                    _pingTimer = null;
                 }
                 if (_gameDetectTimer != null)
                 {
                     _gameDetectTimer.Dispose();
+                    _gameDetectTimer = null;
                 }
                 if (_compactLogo != null)
                 {
                     _compactLogo.Dispose();
+                    _compactLogo = null;
                 }
                 if (_headerLogo != null)
                 {
                     _headerLogo.Dispose();
+                    _headerLogo = null;
                 }
                 if (_navFontActive != null)
                 {
@@ -9574,6 +9843,7 @@ namespace SandDPI
                 if (_appIcon != null)
                 {
                     _appIcon.Dispose();
+                    _appIcon = null;
                 }
             }
             base.Dispose(disposing);

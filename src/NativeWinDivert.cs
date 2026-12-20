@@ -158,6 +158,7 @@ namespace SandDPI
         }
 
         [DllImport("WinDivert.dll", CallingConvention = CallingConvention.Cdecl, SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.ApplicationDirectory)]
         public static extern IntPtr WinDivertOpen(
             [MarshalAs(UnmanagedType.LPStr)] string filter,
             int layer,
@@ -165,6 +166,7 @@ namespace SandDPI
             ulong flags);
 
         [DllImport("WinDivert.dll", CallingConvention = CallingConvention.Cdecl, SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.ApplicationDirectory)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool WinDivertRecv(
             IntPtr handle,
@@ -174,6 +176,7 @@ namespace SandDPI
             out WINDIVERT_ADDRESS pAddr);
 
         [DllImport("WinDivert.dll", CallingConvention = CallingConvention.Cdecl, SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.ApplicationDirectory)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool WinDivertSend(
             IntPtr handle,
@@ -183,6 +186,7 @@ namespace SandDPI
             ref WINDIVERT_ADDRESS pAddr);
 
         [DllImport("WinDivert.dll", CallingConvention = CallingConvention.Cdecl, SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.ApplicationDirectory)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool WinDivertHelperCalcChecksums(
             byte[] pPacket,
@@ -191,6 +195,7 @@ namespace SandDPI
             ulong flags);
 
         [DllImport("WinDivert.dll", CallingConvention = CallingConvention.Cdecl, SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.ApplicationDirectory)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool WinDivertHelperCompileFilter(
             [MarshalAs(UnmanagedType.LPStr)] string filter,
@@ -201,17 +206,20 @@ namespace SandDPI
             out uint errorPos);
 
         [DllImport("WinDivert.dll", CallingConvention = CallingConvention.Cdecl, SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.ApplicationDirectory)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool WinDivertShutdown(
             IntPtr handle,
             int how);
 
         [DllImport("WinDivert.dll", CallingConvention = CallingConvention.Cdecl, SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.ApplicationDirectory)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool WinDivertClose(
             IntPtr handle);
 
         [DllImport("WinDivert.dll", CallingConvention = CallingConvention.Cdecl, SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.ApplicationDirectory)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool WinDivertSetParam(
             IntPtr handle,

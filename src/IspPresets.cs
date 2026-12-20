@@ -117,7 +117,10 @@ namespace SandDPI
         public static IspPreset[] GetAll()
         {
             IspPreset[] copy = new IspPreset[Presets.Length];
-            Array.Copy(Presets, copy, Presets.Length);
+            for (int i = 0; i < Presets.Length; i++)
+            {
+                copy[i] = ClonePreset(Presets[i]);
+            }
             return copy;
         }
 
@@ -133,11 +136,30 @@ namespace SandDPI
             {
                 if (string.Equals(Presets[i].Id, trimmed, StringComparison.OrdinalIgnoreCase))
                 {
-                    return Presets[i];
+                    return ClonePreset(Presets[i]);
                 }
             }
 
             return null;
+        }
+
+        private static IspPreset ClonePreset(IspPreset p)
+        {
+            if (p == null)
+            {
+                return null;
+            }
+
+            return new IspPreset(
+                p.Id,
+                p.Name,
+                p.Mode,
+                p.DnsServer,
+                p.UseDoH,
+                p.DoHUrl,
+                p.BlockQuic,
+                p.DescriptionTr,
+                p.DescriptionEn);
         }
     }
 }

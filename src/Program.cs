@@ -13,9 +13,11 @@ namespace SandDPI
         private static readonly IntPtr HwndBroadcast = new IntPtr(0xFFFF);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static extern uint RegisterWindowMessage(string lpString);
 
         [DllImport("user32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
         internal static readonly uint ShowExistingInstanceMsg = RegisterWindowMessage(ShowExistingMessageName);
@@ -96,7 +98,10 @@ namespace SandDPI
                     }
                 }
 
-                Application.Run(new MainForm(isAutoStart));
+                using (MainForm mainForm = new MainForm(isAutoStart))
+                {
+                    Application.Run(mainForm);
+                }
             }
             finally
             {

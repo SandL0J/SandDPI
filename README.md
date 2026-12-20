@@ -73,7 +73,7 @@ Bu depo tamamen saf açık kaynak kod içerir (`.exe`, `.dll`, `.sys` barındır
 
 ```cmd
 C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe ^
-  /target:winexe /platform:x64 /optimize+ /unsafe /utf8output ^
+  /target:winexe /platform:x64 /optimize+ /utf8output ^
   /win32manifest:src\app.manifest /win32icon:src\app.ico ^
   /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.ServiceProcess.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll ^
   /out:SandDPI.exe ^

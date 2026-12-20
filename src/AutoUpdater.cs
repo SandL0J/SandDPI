@@ -3,7 +3,9 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
@@ -24,12 +26,12 @@ namespace SandDPI
     {
         private const string RepoPathPrefix = "/SandL0J/SandDPI/";
         private const string TargetExeFileName = "SandDPI.exe";
-        private const string UpdaterUserAgent = "SandDPI-Updater/1.5.5";
+        private const string UpdaterUserAgent = "SandDPI-Updater/" + NetworkTools.CurrentVersion;
         private const long MaxDownloadBytes = 150L * 1024L * 1024L;
         private const int HttpTimeoutMs = 30000;
         private const int MaxZipEntries = 512;
         private const long MaxExtractedBytes = 200L * 1024L * 1024L;
-        private static readonly char[] UnsafeCmdChars = new char[] { '"', '\r', '\n', '&', '^', '!', '%' };
+        private static readonly char[] UnsafeCmdChars = new char[] { '"', '\r', '\n', '&', '^', '!', '%', '|', '<', '>', '(', ')' };
         private static readonly Regex VersionInUrlRegex = new Regex(@"v?(\d+\.\d+(?:\.\d+)*)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         public static Task<UpdateDownloadResult> DownloadAndStageUpdateAsync(
@@ -95,17 +97,36 @@ namespace SandDPI
 
             if (HasUnsafeCmdChars(fullStagingDir) ||
                 HasUnsafeCmdChars(fullCurrentExe) ||
-                HasUnsafeCmdChars(targetDir))
+                HasUnsafeCmdChars(targetDir) ||
+                HasUnsafeCmdChars(stagedExePath) ||
+                HasUnsafeCmdChars(stagedListsDir) ||
+                HasUnsafeCmdChars(targetListsDir))
             {
                 error = "Uygulama yolunda desteklenmeyen karakter bulunuyor.";
                 return false;
             }
 
             int currentPid = Process.GetCurrentProcess().Id;
-            string tempDir = Path.GetTempPath();
+            string scriptDir;
+            try
+            {
+                scriptDir = CreateSecureAdminStagingDirectory("sanddpi_script_");
+            }
+            catch (Exception ex)
+            {
+                error = "Güvenli geçici güncelleme klasörü oluşturulamadı: " + ex.Message;
+                return false;
+            }
             string scriptPath = Path.Combine(
-                tempDir,
+                scriptDir,
                 "sanddpi_update_" + Guid.NewGuid().ToString("N") + ".cmd");
+
+            if (HasUnsafeCmdChars(scriptDir) || HasUnsafeCmdChars(scriptPath))
+            {
+                TryDeleteDirectory(scriptDir);
+                error = "Geçici güncelleme yolunda desteklenmeyen karakter bulunuyor.";
+                return false;
+            }
 
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("@echo off");
@@ -147,7 +168,7 @@ namespace SandDPI
             sb.AppendLine("start \"\" /D \"%TARGET_DIR%\" \"%TARGET_EXE%\"");
             sb.AppendLine(":cleanup");
             sb.AppendLine("rmdir /S /Q \"%STAGING_DIR%\" >nul 2>&1");
-            sb.AppendLine("del /F /Q \"%~f0\" >nul 2>&1");
+            sb.AppendLine("del /F /Q \"%~f0\" >nul 2>&1 & rmdir /Q \"" + EscapeCmdPercent(scriptDir) + "\" >nul 2>&1");
             sb.AppendLine("endlocal");
 
             try
@@ -155,33 +176,37 @@ namespace SandDPI
                 UTF8Encoding utf8NoBom = new UTF8Encoding(false);
                 File.WriteAllText(scriptPath, sb.ToString(), utf8NoBom);
 
-                string comspec = Environment.GetEnvironmentVariable("COMSPEC");
-                if (string.IsNullOrWhiteSpace(comspec) || !File.Exists(comspec))
+                string cmdExePath = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+                if (!File.Exists(cmdExePath))
                 {
-                    comspec = "cmd.exe";
+                    TryDeleteDirectory(scriptDir);
+                    error = "Sistem komut yorumlayıcısı (System32\\cmd.exe) bulunamadı.";
+                    return false;
                 }
 
                 ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = comspec;
+                psi.FileName = cmdExePath;
                 psi.Arguments = "/c \"" + scriptPath + "\"";
-                psi.WorkingDirectory = tempDir;
+                psi.WorkingDirectory = Environment.SystemDirectory;
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
                 psi.WindowStyle = ProcessWindowStyle.Hidden;
 
-                Process started = Process.Start(psi);
-                if (started == null)
+                using (Process started = Process.Start(psi))
                 {
-                    TryDeleteFile(scriptPath);
-                    error = "Güncelleme yardımcı betiği başlatılamadı.";
-                    return false;
+                    if (started == null)
+                    {
+                        TryDeleteDirectory(scriptDir);
+                        error = "Güncelleme yardımcı betiği başlatılamadı.";
+                        return false;
+                    }
                 }
 
                 return true;
             }
             catch (Exception ex)
             {
-                TryDeleteFile(scriptPath);
+                TryDeleteDirectory(scriptDir);
                 error = "Güncelleme başlatılamadı: " + ex.Message;
                 return false;
             }
@@ -203,14 +228,18 @@ namespace SandDPI
                 return result;
             }
 
-            string stagingDir = Path.Combine(
-                Path.GetTempPath(),
-                "SandDPI_Update_" + Guid.NewGuid().ToString("N"));
-            string zipPath = Path.Combine(stagingDir, "update_package.zip");
+            string normalizedExpected = NormalizeSha256(expectedSha256OrNull ?? string.Empty);
+            if (!IsValidSha256Hex(normalizedExpected))
+            {
+                result.Message = "Güncelleme paketi için geçerli SHA-256 doğrulama özeti bulunamadı. Güvenlik nedeniyle otomatik kurulum iptal edildi.";
+                return result;
+            }
 
+            string stagingDir = null;
             try
             {
-                Directory.CreateDirectory(stagingDir);
+                stagingDir = CreateSecureAdminStagingDirectory("SandDPI_Update_");
+                string zipPath = Path.Combine(stagingDir, "update_package.zip");
                 EnableTls12();
                 ReportProgress(onProgress, 0);
 
@@ -220,15 +249,11 @@ namespace SandDPI
                 string actualSha256 = ComputeFileSha256Hex(zipPath);
                 result.Sha256 = actualSha256;
 
-                if (!string.IsNullOrWhiteSpace(expectedSha256OrNull))
+                if (!string.Equals(actualSha256, normalizedExpected, StringComparison.OrdinalIgnoreCase))
                 {
-                    string normalizedExpected = NormalizeSha256(expectedSha256OrNull);
-                    if (!string.Equals(actualSha256, normalizedExpected, StringComparison.OrdinalIgnoreCase))
-                    {
-                        TryDeleteDirectory(stagingDir);
-                        result.Message = "SHA-256 doğrulaması başarısız oldu. İndirilen dosya bozuk veya eşleşmiyor.";
-                        return result;
-                    }
+                    TryDeleteDirectory(stagingDir);
+                    result.Message = "SHA-256 doğrulaması başarısız oldu. İndirilen dosya bozuk veya eşleşmiyor.";
+                    return result;
                 }
 
                 ReportProgress(onProgress, 95);
@@ -281,26 +306,25 @@ namespace SandDPI
                 return false;
             }
 
-            if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+                !uri.IsDefaultPort ||
+                !string.IsNullOrEmpty(uri.UserInfo))
             {
                 error = "Güvenlik nedeniyle yalnızca HTTPS indirme adresleri desteklenir.";
                 return false;
             }
 
             string host = uri.Host ?? string.Empty;
-            bool isGitHubHost =
-                string.Equals(host, "github.com", StringComparison.OrdinalIgnoreCase) ||
-                host.EndsWith(".github.com", StringComparison.OrdinalIgnoreCase) ||
-                host.EndsWith(".githubusercontent.com", StringComparison.OrdinalIgnoreCase);
-
-            if (!isGitHubHost)
+            if (!string.Equals(host, "github.com", StringComparison.OrdinalIgnoreCase))
             {
                 error = "Yalnızca GitHub (SandL0J/SandDPI) indirme adreslerine izin verilir.";
                 return false;
             }
 
-            if (string.Equals(host, "github.com", StringComparison.OrdinalIgnoreCase) &&
-                !uri.AbsolutePath.StartsWith(RepoPathPrefix, StringComparison.OrdinalIgnoreCase))
+            string unescapedPath = Uri.UnescapeDataString(uri.AbsolutePath ?? string.Empty);
+            if (!uri.AbsolutePath.StartsWith(RepoPathPrefix, StringComparison.OrdinalIgnoreCase) ||
+                !unescapedPath.StartsWith(RepoPathPrefix, StringComparison.OrdinalIgnoreCase) ||
+                unescapedPath.IndexOf("..", StringComparison.Ordinal) >= 0)
             {
                 error = "İndirme adresi SandL0J/SandDPI deposuna ait değil.";
                 return false;
@@ -309,11 +333,111 @@ namespace SandDPI
             return true;
         }
 
+        private static bool IsAllowedRedirectUri(Uri uri)
+        {
+            if (uri == null ||
+                !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+                !uri.IsDefaultPort ||
+                !string.IsNullOrEmpty(uri.UserInfo))
+            {
+                return false;
+            }
+
+            string host = uri.Host ?? string.Empty;
+            if (string.Equals(host, "github.com", StringComparison.OrdinalIgnoreCase))
+            {
+                string unescapedPath = Uri.UnescapeDataString(uri.AbsolutePath ?? string.Empty);
+                return uri.AbsolutePath.StartsWith(RepoPathPrefix, StringComparison.OrdinalIgnoreCase) &&
+                       unescapedPath.StartsWith(RepoPathPrefix, StringComparison.OrdinalIgnoreCase) &&
+                       unescapedPath.IndexOf("..", StringComparison.Ordinal) < 0;
+            }
+
+            return string.Equals(host, "objects.githubusercontent.com", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(host, "release-assets.githubusercontent.com", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(host, "codeload.github.com", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsValidSha256Hex(string value)
+        {
+            if (string.IsNullOrEmpty(value) || value.Length != 64)
+            {
+                return false;
+            }
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                if (!isHex)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static string CreateSecureAdminStagingDirectory(string prefix)
+        {
+            string commonAppData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+            string appRoot = !string.IsNullOrEmpty(commonAppData)
+                ? Path.Combine(commonAppData, "SandDPI")
+                : null;
+            string baseRoot = !string.IsNullOrEmpty(appRoot)
+                ? Path.Combine(appRoot, "UpdateStaging")
+                : Path.Combine(Path.GetTempPath(), "SandDPI_UpdateStaging");
+
+            DirectorySecurity dirSec = new DirectorySecurity();
+            dirSec.SetAccessRuleProtection(true, false);
+            SecurityIdentifier adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            SecurityIdentifier systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            dirSec.AddAccessRule(new FileSystemAccessRule(
+                adminsSid,
+                FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+            dirSec.AddAccessRule(new FileSystemAccessRule(
+                systemSid,
+                FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+
+            if (!string.IsNullOrEmpty(appRoot))
+            {
+                EnsureSecureNonReparseDirectory(appRoot, dirSec);
+            }
+
+            EnsureSecureNonReparseDirectory(baseRoot, dirSec);
+
+            string dirPath = Path.Combine(baseRoot, prefix + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dirPath, dirSec);
+            Directory.SetAccessControl(dirPath, dirSec);
+            return dirPath;
+        }
+
+        private static void EnsureSecureNonReparseDirectory(string path, DirectorySecurity dirSec)
+        {
+            if (Directory.Exists(path))
+            {
+                FileAttributes attrs = File.GetAttributes(path);
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new IOException("Güvenli geçici klasör yolunda beklenmeyen bağlantı noktası (reparse point) tespit edildi.");
+                }
+                Directory.SetAccessControl(path, dirSec);
+            }
+            else
+            {
+                Directory.CreateDirectory(path, dirSec);
+                Directory.SetAccessControl(path, dirSec);
+            }
+        }
+
         private static void EnableTls12()
         {
             try
             {
-                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
             }
             catch
             {
@@ -323,76 +447,128 @@ namespace SandDPI
 
         private static void DownloadFileWithProgress(Uri uri, string destinationPath, Action<int> onProgress)
         {
-            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(uri);
-            request.Method = "GET";
-            request.UserAgent = UpdaterUserAgent;
-            request.Accept = "application/octet-stream, application/zip, */*";
-            request.AllowAutoRedirect = true;
-            request.MaximumAutomaticRedirections = 10;
-            request.Timeout = HttpTimeoutMs;
-            request.ReadWriteTimeout = HttpTimeoutMs;
-            request.Proxy = WebRequest.DefaultWebProxy;
+            Uri currentUri = uri;
+            const int maxRedirects = 10;
 
-            using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
+            for (int redirectCount = 0; redirectCount <= maxRedirects; redirectCount++)
             {
-                if (response.StatusCode != HttpStatusCode.OK)
+                HttpWebRequest request = (HttpWebRequest)WebRequest.Create(currentUri);
+                request.Method = "GET";
+                request.UserAgent = UpdaterUserAgent;
+                request.Accept = "application/octet-stream, application/zip, */*";
+                request.AllowAutoRedirect = false;
+                request.KeepAlive = false;
+                request.Timeout = HttpTimeoutMs;
+                request.ReadWriteTimeout = HttpTimeoutMs;
+                request.Proxy = WebRequest.DefaultWebProxy;
+
+                HttpWebResponse response = null;
+                try
                 {
-                    throw new IOException(string.Format("HTTP {0}", (int)response.StatusCode));
+                    response = (HttpWebResponse)request.GetResponse();
                 }
-
-                long contentLength = response.ContentLength;
-                if (contentLength > MaxDownloadBytes)
+                catch (WebException wex)
                 {
-                    throw new IOException("Güncelleme paketi izin verilen boyut sınırını aşıyor.");
-                }
-
-                using (Stream responseStream = response.GetResponseStream())
-                {
-                    if (responseStream == null)
+                    HttpWebResponse errResp = wex.Response as HttpWebResponse;
+                    if (errResp != null)
                     {
-                        throw new IOException("Sunucudan veri akışı alınamadı.");
-                    }
-
-                    using (FileStream fileStream = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None))
-                    {
-                        byte[] buffer = new byte[16384];
-                        long totalRead = 0;
-                        int lastReportedPercent = 0;
-                        int bytesRead;
-
-                        while ((bytesRead = responseStream.Read(buffer, 0, buffer.Length)) > 0)
+                        int errStatus = (int)errResp.StatusCode;
+                        if (errStatus == 301 || errStatus == 302 || errStatus == 303 || errStatus == 307 || errStatus == 308)
                         {
-                            totalRead += bytesRead;
-                            if (totalRead > MaxDownloadBytes)
-                            {
-                                throw new IOException("Güncelleme paketi izin verilen boyut sınırını aşıyor.");
-                            }
-
-                            fileStream.Write(buffer, 0, bytesRead);
-
-                            if (contentLength > 0)
-                            {
-                                int percent = (int)((totalRead * 90L) / contentLength);
-                                if (percent > 90)
-                                {
-                                    percent = 90;
-                                }
-
-                                if (percent > lastReportedPercent)
-                                {
-                                    lastReportedPercent = percent;
-                                    ReportProgress(onProgress, percent);
-                                }
-                            }
+                            response = errResp;
                         }
-
-                        if (totalRead == 0)
+                        else
                         {
-                            throw new IOException("İndirilen güncelleme dosyası boş.");
+                            errResp.Close();
+                            throw;
                         }
                     }
+                    else
+                    {
+                        throw;
+                    }
+                }
+
+                using (response)
+                {
+                    int statusInt = (int)response.StatusCode;
+                    if (statusInt == 301 || statusInt == 302 || statusInt == 303 || statusInt == 307 || statusInt == 308)
+                    {
+                        string location = response.Headers["Location"];
+                        Uri nextUri;
+                        if (string.IsNullOrWhiteSpace(location) ||
+                            !Uri.TryCreate(currentUri, location.Trim(), out nextUri) ||
+                            !IsAllowedRedirectUri(nextUri))
+                        {
+                            throw new IOException("Güncelleme yönlendirmesi güvenilir olmayan bir adrese işaret ediyor.");
+                        }
+                        currentUri = nextUri;
+                        continue;
+                    }
+
+                    if (response.StatusCode != HttpStatusCode.OK)
+                    {
+                        throw new IOException(string.Format("HTTP {0}", statusInt));
+                    }
+
+                    long contentLength = response.ContentLength;
+                    if (contentLength > MaxDownloadBytes)
+                    {
+                        throw new IOException("Güncelleme paketi izin verilen boyut sınırını aşıyor.");
+                    }
+
+                    using (Stream responseStream = response.GetResponseStream())
+                    {
+                        if (responseStream == null)
+                        {
+                            throw new IOException("Sunucudan veri akışı alınamadı.");
+                        }
+
+                        using (FileStream fileStream = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                        {
+                            byte[] buffer = new byte[16384];
+                            long totalRead = 0;
+                            int lastReportedPercent = 0;
+                            int bytesRead;
+
+                            while ((bytesRead = responseStream.Read(buffer, 0, buffer.Length)) > 0)
+                            {
+                                totalRead += bytesRead;
+                                if (totalRead > MaxDownloadBytes)
+                                {
+                                    throw new IOException("Güncelleme paketi izin verilen boyut sınırını aşıyor.");
+                                }
+
+                                fileStream.Write(buffer, 0, bytesRead);
+
+                                if (contentLength > 0)
+                                {
+                                    int percent = (int)((totalRead * 90L) / contentLength);
+                                    if (percent > 90)
+                                    {
+                                        percent = 90;
+                                    }
+
+                                    if (percent > lastReportedPercent)
+                                    {
+                                        lastReportedPercent = percent;
+                                        ReportProgress(onProgress, percent);
+                                    }
+                                }
+                            }
+
+                            if (totalRead == 0)
+                            {
+                                throw new IOException("İndirilen güncelleme dosyası boş.");
+                            }
+                        }
+                    }
+
+                    return;
                 }
             }
+
+            throw new IOException("Çok fazla HTTP yönlendirmesi.");
         }
 
         private static string ComputeFileSha256Hex(string filePath)
