@@ -1,10 +1,11 @@
-<#
+﻿<#
 .SYNOPSIS
-    SandDPI GitHub vitrinindeki (README.md, banner.svg, download.svg, docs/index.html)
-    sürüm numarası, indirme bağlantıları ve SHA-256 bilgilerini tek komutla senkronize eder.
+    SandDPI sürüm numarasını kaynak kod, manifest, Inno Setup betiği ve
+    vitrin belgeleri genelinde güvenli ve kapsamlı biçimde senkronize eder.
+    WinDivert gibi üçüncü taraf bağlantılara dokunmaz.
 
 .EXAMPLE
-    .\.github\scripts\sync-release.ps1 -Version 1.6.0
+    .\.github\scripts\sync-release.ps1 -Version 2.0.0
 #>
 [CmdletBinding()]
 param(
@@ -16,81 +17,85 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $cleanVer = $Version.TrimStart('v', 'V')
+$fileVer = "$cleanVer.0"
 $tag = "v$cleanVer"
 
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-$exePath = Join-Path $repoRoot 'SandDPI.exe'
-
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
-function Update-RegexInFile {
+function Update-RegexPatternsInFile {
     param(
-        [string]$Path,
-        [string]$Pattern,
-        [string]$Replacement
+        [string]$RelativePath,
+        [hashtable[]]$Replacements
     )
-    if (-not (Test-Path -LiteralPath $Path)) {
-        Write-Warning "Dosya bulunamadı, atlanıyor: $Path"
+
+    $fullPath = Join-Path $repoRoot $RelativePath
+    if (-not (Test-Path -LiteralPath $fullPath)) {
+        Write-Warning "Dosya bulunamadı, atlanıyor: $RelativePath"
         return
     }
-    $content = [System.IO.File]::ReadAllText($Path, $utf8NoBom)
-    $updated = [regex]::Replace($content, $Pattern, $Replacement)
+
+    $content = [System.IO.File]::ReadAllText($fullPath, $utf8NoBom)
+    $updated = $content
+    foreach ($rule in $Replacements) {
+        $updated = [regex]::Replace($updated, $rule.Pattern, $rule.Replacement)
+    }
+
     if ($updated -ne $content) {
-        [System.IO.File]::WriteAllText($Path, $updated, $utf8NoBom)
-        Write-Host "Güncellendi: $Path" -ForegroundColor Green
+        [System.IO.File]::WriteAllText($fullPath, $updated, $utf8NoBom)
+        Write-Host "Güncellendi: $RelativePath" -ForegroundColor Green
     } else {
-        Write-Host "Değişiklik yok: $Path" -ForegroundColor DarkGray
+        Write-Host "Değişiklik yok: $RelativePath" -ForegroundColor DarkGray
     }
 }
 
-# 1. Sürüm etiketlerini güncelle (vX.Y.Z -> yeni tag)
-$targets = @(
-    (Join-Path $repoRoot 'README.md'),
-    (Join-Path $repoRoot 'README.en.md'),
-    (Join-Path $repoRoot 'docs\assets\banner.svg'),
-    (Join-Path $repoRoot 'docs\assets\download.svg'),
-    (Join-Path $repoRoot 'docs\index.html')
+# 1. PE metadata (src/AssemblyInfo.cs)
+Update-RegexPatternsInFile -RelativePath 'src\AssemblyInfo.cs' -Replacements @(
+    @{ Pattern = '(AssemblyVersion\(")\d+\.\d+\.\d+\.\d+("\))'; Replacement = "`${1}$fileVer`${2}" },
+    @{ Pattern = '(AssemblyFileVersion\(")\d+\.\d+\.\d+\.\d+("\))'; Replacement = "`${1}$fileVer`${2}" },
+    @{ Pattern = '(AssemblyInformationalVersion\(")\d+\.\d+\.\d+("\))'; Replacement = "`${1}$cleanVer`${2}" }
 )
 
-foreach ($file in $targets) {
-    Update-RegexInFile -Path $file -Pattern 'v\d+\.\d+\.\d+' -Replacement $tag
-}
+# 2. Windows manifest (src/app.manifest)
+Update-RegexPatternsInFile -RelativePath 'src\app.manifest' -Replacements @(
+    @{ Pattern = '(<assemblyIdentity\s+version=")\d+\.\d+\.\d+\.\d+(")'; Replacement = "`${1}$fileVer`${2}" }
+)
 
-# 2. SandDPI.exe varsa boyut ve SHA-256 değerlerini güncelle
-if (Test-Path -LiteralPath $exePath) {
-    $exeInfo = Get-Item -LiteralPath $exePath
-    $byteStr = $exeInfo.Length.ToString('N0', [System.Globalization.CultureInfo]::GetCultureInfo('tr-TR'))
-    $sha256 = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToUpperInvariant()
+# 3. Uygulama sürüm sabiti (src/NetworkTools.cs)
+Update-RegexPatternsInFile -RelativePath 'src\NetworkTools.cs' -Replacements @(
+    @{ Pattern = '(public\s+const\s+string\s+CurrentVersion\s*=\s*")\d+\.\d+\.\d+(")'; Replacement = "`${1}$cleanVer`${2}" }
+)
 
-    Write-Host "Tespit edilen ikili: $byteStr bayt | SHA-256: $sha256" -ForegroundColor Cyan
+# 4. Inno Setup kurulum betiği (installer/SandDPI.iss)
+Update-RegexPatternsInFile -RelativePath 'installer\SandDPI.iss' -Replacements @(
+    @{ Pattern = '(#define\s+MyAppVersion\s+")\d+\.\d+\.\d+(")'; Replacement = "`${1}$cleanVer`${2}" }
+)
 
-    # README.md ve README.en.md RELEASE-SHA bloğu
-    $readmePath = Join-Path $repoRoot 'README.md'
-    $shaBlockTr = @"
-<!-- RELEASE-SHA:START -->
-- **Sürüm:** ``$tag``
-- **Dosya:** ``SandDPI.exe`` (``$byteStr`` bayt)
-- **SHA-256:** ``$sha256``
-<!-- RELEASE-SHA:END -->
-"@
-    Update-RegexInFile -Path $readmePath -Pattern '(?s)<!-- RELEASE-SHA:START -->.*?<!-- RELEASE-SHA:END -->' -Replacement $shaBlockTr
+# 5. README.md ve README.en.md — yalnızca SandDPI bağlantıları/referansları (WinDivert URL'lerine DOKUNMA!)
+$readmeRules = @(
+    @{ Pattern = '(SandDPI-)v\d+\.\d+\.\d+(-win64\.zip|-setup\.exe)'; Replacement = "`${1}$tag`${2}" },
+    @{ Pattern = '(/SandL0J/SandDPI/releases/tag/)v\d+\.\d+\.\d+'; Replacement = "`${1}$tag" },
+    @{ Pattern = '(SandDPI\s+)v\d+\.\d+\.\d+'; Replacement = "`${1}$tag" }
+)
+Update-RegexPatternsInFile -RelativePath 'README.md' -Replacements $readmeRules
+Update-RegexPatternsInFile -RelativePath 'README.en.md' -Replacements $readmeRules
 
-    $readmeEnPath = Join-Path $repoRoot 'README.en.md'
-    $shaBlockEn = @"
-<!-- RELEASE-SHA:START -->
-- **Version:** ``$tag``
-- **Binary:** ``SandDPI.exe`` (``$byteStr`` bytes)
-- **SHA-256:** ``$sha256``
-<!-- RELEASE-SHA:END -->
-"@
-    Update-RegexInFile -Path $readmeEnPath -Pattern '(?s)<!-- RELEASE-SHA:START -->.*?<!-- RELEASE-SHA:END -->' -Replacement $shaBlockEn
+# 6. Vitrin SVG rozeti (docs/assets/download.svg)
+Update-RegexPatternsInFile -RelativePath 'docs\assets\download.svg' -Replacements @(
+    @{ Pattern = '(>)v\d+\.\d+\.\d+(\s*·\s*Windows)'; Replacement = "`${1}$tag`${2}" }
+)
 
-    # docs/index.html boyut ve SHA-256 güncellemesi
-    $indexPath = Join-Path $repoRoot 'docs\index.html'
-    Update-RegexInFile -Path $indexPath -Pattern '\(\s*v\d+\.\d+\.\d+\s*•\s*[\d\.]+\s*bayt\s*\)' -Replacement "($tag • $byteStr bayt)"
-    Update-RegexInFile -Path $indexPath -Pattern '[A-F0-9]{64}' -Replacement $sha256
-} else {
-    Write-Warning "SandDPI.exe bulunamadı; yalnızca sürüm etiketleri güncellendi."
-}
+# 7. GitHub Pages vitrini (docs/index.html) — yalnızca SandDPI sürüm etiketleri ve indirme bağlantıları
+#    (SHA-256 değerleri deterministik olmayan yerel derlemelerden yazılmaz; kaynak GitHub Release SHA256SUMS.txt dosyasıdır.)
+Update-RegexPatternsInFile -RelativePath 'docs\index.html' -Replacements @(
+    @{ Pattern = '(SandDPI\s+)v\d+\.\d+\.\d+'; Replacement = "`${1}$tag" },
+    @{ Pattern = '(<span\s+class="brand-ver">)v\d+\.\d+\.\d+(</span>)'; Replacement = "`${1}$tag`${2}" },
+    @{ Pattern = '(SandDPI-)v\d+\.\d+\.\d+(-win64\.zip|-setup\.exe)'; Replacement = "`${1}$tag`${2}" },
+    @{ Pattern = '(/SandL0J/SandDPI/releases/tag/)v\d+\.\d+\.\d+'; Replacement = "`${1}$tag" },
+    @{ Pattern = '(<span>)v\d+\.\d+\.\d+(\s+Yayında)'; Replacement = "`${1}$tag`${2}" },
+    @{ Pattern = '(?<=\s|>)v\d+\.\d+\.\d+(\s+İndir)'; Replacement = "$tag`${1}" },
+    @{ Pattern = '(>)v\d+\.\d+\.\d+(\s+Sürümü</a>)'; Replacement = "`${1}$tag`${2}" },
+    @{ Pattern = '(\()v\d+\.\d+\.\d+(\s*•)'; Replacement = "`${1}$tag`${2}" }
+)
 
-Write-Host "`nTamamlandı! Yeni sürüm özelliklerini CHANGELOG.md ve README.md (RELEASE-HIGHLIGHTS) içine eklemeyi unutmayın." -ForegroundColor Yellow
+Write-Host "`nTamamlandı ($tag)! Yeni sürüm notlarını CHANGELOG.md içine eklemeyi unutmayın." -ForegroundColor Yellow

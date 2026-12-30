@@ -93,6 +93,16 @@ namespace SandDPI
             return result;
         }
 
+        private sealed class CachedPackEntry
+        {
+            public long LastWriteTicks;
+            public long FileLength;
+            public CountryPack Pack;
+        }
+
+        private static readonly object PackCacheLock = new object();
+        private static readonly Dictionary<string, CachedPackEntry> PackCache = new Dictionary<string, CachedPackEntry>(StringComparer.OrdinalIgnoreCase);
+
         private static CountryPack ParsePackFile(string filePath)
         {
             try
@@ -103,49 +113,76 @@ namespace SandDPI
                     return null;
                 }
 
+                long ticks = fi.LastWriteTimeUtc.Ticks;
+                long length = fi.Length;
+                lock (PackCacheLock)
+                {
+                    CachedPackEntry cached;
+                    if (PackCache.TryGetValue(filePath, out cached) &&
+                        cached.LastWriteTicks == ticks &&
+                        cached.FileLength == length &&
+                        cached.Pack != null)
+                    {
+                        return cached.Pack;
+                    }
+                }
+
                 string fileNameNoExt = Path.GetFileNameWithoutExtension(filePath);
                 string id = fileNameNoExt;
                 string code = "";
                 string nameTr = "";
                 string nameEn = "";
-                int count = 0;
+                HashSet<string> uniqueDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-                string[] lines = File.ReadAllLines(filePath, Encoding.UTF8);
-                for (int i = 0; i < lines.Length; i++)
+                using (StreamReader reader = new StreamReader(filePath, Encoding.UTF8))
                 {
-                    string line = lines[i].Trim();
-                    if (line.Length == 0)
+                    string rawLine;
+                    while ((rawLine = reader.ReadLine()) != null)
                     {
-                        continue;
-                    }
-
-                    if (line.StartsWith("#"))
-                    {
-                        string meta = line.Substring(1).Trim();
-                        if (meta.StartsWith("@id:", StringComparison.OrdinalIgnoreCase))
+                        string line = rawLine.Trim();
+                        if (line.Length == 0)
                         {
-                            string parsedId = meta.Substring(4).Trim();
-                            if (!string.IsNullOrEmpty(parsedId))
+                            continue;
+                        }
+
+                        if (line[0] == '#')
+                        {
+                            string meta = line.Substring(1).Trim();
+                            if (meta.StartsWith("@id:", StringComparison.OrdinalIgnoreCase))
                             {
-                                id = parsedId;
+                                string parsedId = meta.Substring(4).Trim();
+                                if (!string.IsNullOrEmpty(parsedId))
+                                {
+                                    id = parsedId;
+                                }
                             }
+                            else if (meta.StartsWith("@code:", StringComparison.OrdinalIgnoreCase))
+                            {
+                                code = meta.Substring(6).Trim().ToUpperInvariant();
+                            }
+                            else if (meta.StartsWith("@name_tr:", StringComparison.OrdinalIgnoreCase))
+                            {
+                                nameTr = meta.Substring(9).Trim();
+                            }
+                            else if (meta.StartsWith("@name_en:", StringComparison.OrdinalIgnoreCase))
+                            {
+                                nameEn = meta.Substring(9).Trim();
+                            }
+                            continue;
                         }
-                        else if (meta.StartsWith("@code:", StringComparison.OrdinalIgnoreCase))
-                        {
-                            code = meta.Substring(6).Trim().ToUpperInvariant();
-                        }
-                        else if (meta.StartsWith("@name_tr:", StringComparison.OrdinalIgnoreCase))
-                        {
-                            nameTr = meta.Substring(9).Trim();
-                        }
-                        else if (meta.StartsWith("@name_en:", StringComparison.OrdinalIgnoreCase))
-                        {
-                            nameEn = meta.Substring(9).Trim();
-                        }
-                        continue;
-                    }
 
-                    count++;
+                        int commentIdx = line.IndexOf('#');
+                        if (commentIdx >= 0)
+                        {
+                            line = line.Substring(0, commentIdx);
+                        }
+
+                        string normalized = line.Trim().TrimStart('*').Trim('.').ToLowerInvariant();
+                        if (!string.IsNullOrEmpty(normalized))
+                        {
+                            uniqueDomains.Add(normalized);
+                        }
+                    }
                 }
 
                 if (string.IsNullOrEmpty(nameTr))
@@ -171,7 +208,17 @@ namespace SandDPI
                 pack.NameTr = nameTr;
                 pack.NameEn = nameEn;
                 pack.FilePath = filePath;
-                pack.DomainCount = count;
+                pack.DomainCount = uniqueDomains.Count;
+
+                lock (PackCacheLock)
+                {
+                    PackCache[filePath] = new CachedPackEntry
+                    {
+                        LastWriteTicks = ticks,
+                        FileLength = length,
+                        Pack = pack
+                    };
+                }
                 return pack;
             }
             catch

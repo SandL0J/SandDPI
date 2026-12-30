@@ -20,17 +20,11 @@ namespace SandDPI
         }
 
         /// <summary>
-        /// Returns true if the IPv4 address (host byte order) belongs to a European Roblox AS22697 subnet
+        /// Returns true if the 3rd octet of a Roblox AS22697 (128.116.x.y) address belongs to a European subnet
         /// (Frankfurt, Amsterdam, London, Warsaw, Paris).
         /// </summary>
-        public static bool IsEuRobloxIp(uint ipHostOrder)
+        public static bool IsEuRobloxThirdOctet(byte thirdOctet)
         {
-            if ((ipHostOrder & Prefix16Mask) != RobloxAs22697Prefix)
-            {
-                return false;
-            }
-
-            byte thirdOctet = (byte)((ipHostOrder >> 8) & 0xFFu);
             switch (thirdOctet)
             {
                 // Frankfurt (DE)
@@ -56,18 +50,24 @@ namespace SandDPI
         }
 
         /// <summary>
+        /// Returns true if the IPv4 address (host byte order) belongs to a European Roblox AS22697 subnet
+        /// (Frankfurt, Amsterdam, London, Warsaw, Paris).
+        /// </summary>
+        public static bool IsEuRobloxIp(uint ipHostOrder)
+        {
+            return (ipHostOrder & Prefix16Mask) == RobloxAs22697Prefix &&
+                   IsEuRobloxThirdOctet((byte)((ipHostOrder >> 8) & 0xFFu));
+        }
+
+        /// <summary>
         /// Returns true if the IPv4 address (host byte order) belongs to Roblox AS22697 (128.116.0.0/16)
         /// and is outside the European subnets (Frankfurt, Amsterdam, London, Warsaw, Paris).
         /// Non-Roblox IPv4 addresses always return false.
         /// </summary>
         public static bool IsNonEuRobloxIp(uint ipHostOrder)
         {
-            if ((ipHostOrder & Prefix16Mask) != RobloxAs22697Prefix)
-            {
-                return false;
-            }
-
-            return !IsEuRobloxIp(ipHostOrder);
+            return (ipHostOrder & Prefix16Mask) == RobloxAs22697Prefix &&
+                   !IsEuRobloxThirdOctet((byte)((ipHostOrder >> 8) & 0xFFu));
         }
     }
 }

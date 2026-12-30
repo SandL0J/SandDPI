@@ -4,6 +4,12 @@
 
 # e-Devlet ve Kamu Hizmetleri
 turkiye.gov.tr
+edevlet.gov.tr
+gib.gov.tr
+enabiz.gov.tr
+mhrs.gov.tr
+osym.gov.tr
+uyap.gov.tr
 
 # Bankacılık ve Ödeme Sistemleri
 ziraatbank.com.tr
@@ -16,12 +22,30 @@ halkbank.com.tr
 enpara.com
 papara.com
 qnb.com.tr
+qnbfinansbank.com
 denizbank.com
+kuveytturk.com.tr
+teb.com.tr
+ing.com.tr
+odeabank.com.tr
+iyzico.com
+paytr.com
+bkm.com.tr
 
 # Anti-Cheat ve Oyun Başlatıcıları
 riotgames.com
+riotcdn.net
+pvp.net
+rgpub.io
 playvalorant.com
 easy.ac
+eac-cdn.com
 battleye.com
+faceit.com
 steampowered.com
+steamcommunity.com
+steamcontent.com
 epicgames.com
+battle.net
+ea.com
+xboxlive.com

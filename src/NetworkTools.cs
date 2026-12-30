@@ -7,6 +7,8 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Runtime.Serialization;
+using System.Runtime.Serialization.Json;
 using System.Security;
 using System.Security.AccessControl;
 using System.Security.Authentication;
@@ -98,6 +100,10 @@ namespace SandDPI
         public bool Success { get; set; }
         public bool Cancelled { get; set; }
         public bool StoppedEarlyOnLightest { get; set; }
+        public bool IsOffline { get; set; }
+        public bool IsCaptivePortal { get; set; }
+        public bool AlreadyUnblocked { get; set; }
+        public bool IsPartialSuccess { get; set; }
         public int RecommendedTierNumber { get; set; }
         public DpiMode RecommendedMode { get; set; }
         public string RecommendedProfileName { get; set; }
@@ -108,6 +114,14 @@ namespace SandDPI
         public bool RecommendedBlockQuicInitial { get; set; }
         public string Details { get; set; }
         public List<StrategyTestRow> Rows { get; set; }
+    }
+
+    public sealed class NetworkResetResult
+    {
+        public bool Success;
+        public bool InternetReachable;
+        public string Summary;
+        public List<string> Steps = new List<string>();
     }
 
     public sealed class RobloxServerInfo
@@ -141,9 +155,9 @@ namespace SandDPI
         public string Details { get; set; }
     }
 
-    public static class NetworkTools
+    public static partial class NetworkTools
     {
-        public const string CurrentVersion = "1.5.6";
+        public const string CurrentVersion = "2.0.0";
         public const string BrandName = "SandDPI";
 
         [System.Runtime.InteropServices.DllImport("dnsapi.dll", EntryPoint = "DnsFlushResolverCache")]
@@ -152,6 +166,7 @@ namespace SandDPI
 
         private const string AutoStartTaskName = "SandDPI_AutoStart";
         private const string GitHubLatestReleaseApiUrl = "https://api.github.com/repos/SandL0J/SandDPI/releases/latest";
+        private const string GitHubLatestReleaseWebUrl = "https://github.com/SandL0J/SandDPI/releases/latest";
         private const string GitHubReleasesFallbackUrl = "https://github.com/SandL0J/SandDPI/releases";
         private const string DohCheckUrl = "https://1.1.1.1/dns-query?name=tr.rbxcdn.com&type=A";
         private const string LatencyBackupRegPath = @"Software\SandDPI\LatencyBackup";
@@ -162,6 +177,29 @@ namespace SandDPI
         private static readonly Regex PathSanitizeRegex = new Regex(@"[A-Za-z]:\\[^\s""'<>|\)]+", RegexOptions.Compiled);
         private static readonly Regex RobloxConnectRegex = new Regex(@"Connecting to (?:UDMUX server )?(\d+\.\d+\.\d+\.\d+):(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex RobloxDisconnectRegex = new Regex(@"Disconnect(?:ed|ing)?\s+from|Connection\s+lost|Destroying\s+NetworkClient|Replicator\s+destroyed", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        [DataContract]
+        private sealed class GitHubReleaseDto
+        {
+            [DataMember(Name = "tag_name")]
+            public string TagName { get; set; }
+
+            [DataMember(Name = "html_url")]
+            public string HtmlUrl { get; set; }
+
+            [DataMember(Name = "assets")]
+            public GitHubAssetDto[] Assets { get; set; }
+        }
+
+        [DataContract]
+        private sealed class GitHubAssetDto
+        {
+            [DataMember(Name = "name")]
+            public string Name { get; set; }
+
+            [DataMember(Name = "browser_download_url")]
+            public string BrowserDownloadUrl { get; set; }
+        }
 
         private sealed class ProgressiveTierEntry
         {
@@ -539,23 +577,34 @@ namespace SandDPI
             DnsBenchmarkRow[] results = new DnsBenchmarkRow[total];
             Task[] tasks = new Task[total];
 
-            int idx = 0;
-            for (int p = 0; p < BenchmarkProviders.Length; p++)
+            using (SemaphoreSlim concurrencyGate = new SemaphoreSlim(4, 4))
             {
-                DnsProviderEntry provider = BenchmarkProviders[p];
-                for (int d = 0; d < BenchmarkDomains.Length; d++)
+                int idx = 0;
+                for (int p = 0; p < BenchmarkProviders.Length; p++)
                 {
-                    string domain = BenchmarkDomains[d];
-                    int slot = idx;
-                    tasks[slot] = Task.Factory.StartNew(delegate
+                    DnsProviderEntry provider = BenchmarkProviders[p];
+                    for (int d = 0; d < BenchmarkDomains.Length; d++)
                     {
-                        results[slot] = MeasureHostViaDns(provider.Name, provider.Ip, domain, 1000, 800);
-                    });
-                    idx++;
+                        string domain = BenchmarkDomains[d];
+                        int slot = idx;
+                        tasks[slot] = Task.Factory.StartNew(delegate
+                        {
+                            concurrencyGate.Wait();
+                            try
+                            {
+                                results[slot] = MeasureHostViaDns(provider.Name, provider.Ip, domain, 1000, 800);
+                            }
+                            finally
+                            {
+                                concurrencyGate.Release();
+                            }
+                        });
+                        idx++;
+                    }
                 }
-            }
 
-            Task.WaitAll(tasks);
+                Task.WaitAll(tasks);
+            }
 
             List<DnsBenchmarkRow> ordered = new List<DnsBenchmarkRow>(total);
             for (int i = 0; i < total; i++)
@@ -695,7 +744,8 @@ namespace SandDPI
 
             int count = AutoTuneProviders.Length;
             DnsBenchmarkRow[] rows = new DnsBenchmarkRow[count];
-            Task[] tasks = new Task[count];
+            Task[] tasks = new Task[count + 1];
+            bool udp53HijackDetected = false;
 
             for (int i = 0; i < count; i++)
             {
@@ -707,11 +757,63 @@ namespace SandDPI
                 });
             }
 
+            // Cross-compare UDP 53 vs non-standard Port 5353 on a blocked domain (discord.com) to reliably detect ISP UDP-53 hijacking
+            tasks[count] = Task.Factory.StartNew(delegate
+            {
+                try
+                {
+                    string udp53Ip;
+                    int udp53Ms;
+                    string udp53Err;
+                    bool udp53Ok = QueryDnsARecord(IPAddress.Parse("1.1.1.1"), 53, "discord.com", 900, out udp53Ip, out udp53Ms, out udp53Err);
+
+                    string clean5353Ip = null;
+                    string[] refServers = new string[] { "94.140.14.140:5353", "208.67.222.222:5353" };
+                    for (int s = 0; s < refServers.Length; s++)
+                    {
+                        IPAddress refAddr;
+                        int refPort;
+                        if (ParseDnsEndpoint(refServers[s], out refAddr, out refPort))
+                        {
+                            string ip;
+                            int ms;
+                            string err;
+                            if (QueryDnsARecord(refAddr, refPort, "discord.com", 900, out ip, out ms, out err) &&
+                                !IsBogonOrPrivateIpv4(ip) &&
+                                !IsKnownIspSinkholeIpv4(ip))
+                            {
+                                clean5353Ip = ip;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (clean5353Ip != null)
+                    {
+                        if (!udp53Ok ||
+                            IsBogonOrPrivateIpv4(udp53Ip) ||
+                            IsKnownIspSinkholeIpv4(udp53Ip) ||
+                            !SameIpv4FirstOctet(udp53Ip, clean5353Ip))
+                        {
+                            udp53HijackDetected = true;
+                        }
+                    }
+                    else if (udp53Ok && (IsBogonOrPrivateIpv4(udp53Ip) || IsKnownIspSinkholeIpv4(udp53Ip)))
+                    {
+                        udp53HijackDetected = true;
+                    }
+                }
+                catch
+                {
+                }
+            });
+
             Task.WaitAll(tasks);
 
             // Collect clean reference first-octets & ping baseline from non-standard Port 5353 resolvers to detect ISP UDP-53 hijacking
             HashSet<byte> trustedFirstOctets = new HashSet<byte>();
             int minPort5353Ping = int.MaxValue;
+            bool hasWorkingPort5353 = false;
             for (int i = 0; i < count; i++)
             {
                 DnsBenchmarkRow refRow = rows[i];
@@ -720,6 +822,7 @@ namespace SandDPI
                     !string.IsNullOrEmpty(refRow.DnsIp) &&
                     refRow.DnsIp.EndsWith(":5353", StringComparison.Ordinal))
                 {
+                    hasWorkingPort5353 = true;
                     IPAddress refIp;
                     if (IPAddress.TryParse(refRow.ResolvedIp, out refIp) && refIp.AddressFamily == AddressFamily.InterNetwork)
                     {
@@ -730,6 +833,11 @@ namespace SandDPI
                         minPort5353Ping = refRow.PingMs.Value;
                     }
                 }
+            }
+
+            if (udp53HijackDetected)
+            {
+                SafeLog(logger, "[Oto-Optimize] ISS UDP-53 DNS yönlendirme/zehirleme algılandı — Port 5353 sunuculara öncelik veriliyor.");
             }
 
             DnsBenchmarkRow best = null;
@@ -754,27 +862,14 @@ namespace SandDPI
 
                 if (r.Success && r.DnsMs.HasValue && r.PingMs.HasValue)
                 {
+                    bool isUdp53 = string.IsNullOrEmpty(r.DnsIp) || !r.DnsIp.EndsWith(":5353", StringComparison.Ordinal);
+                    if (isUdp53 && hasWorkingPort5353 && IsSuspectedHijackedUdp53Row(r, udp53HijackDetected, trustedFirstOctets, minPort5353Ping))
+                    {
+                        continue;
+                    }
+
                     int jitter = r.JitterMs.HasValue ? r.JitterMs.Value : 0;
                     int score = r.DnsMs.Value + r.PingMs.Value + jitter;
-
-                    // Penalize suspiciously local Port-53 responses that disagree with Port-5353 CDN prefixes
-                    if (trustedFirstOctets.Count > 0 &&
-                        !string.IsNullOrEmpty(r.DnsIp) &&
-                        !r.DnsIp.EndsWith(":5353", StringComparison.Ordinal))
-                    {
-                        IPAddress candIp;
-                        if (IPAddress.TryParse(r.ResolvedIp, out candIp) && candIp.AddressFamily == AddressFamily.InterNetwork)
-                        {
-                            byte firstOct = candIp.GetAddressBytes()[0];
-                            if (!trustedFirstOctets.Contains(firstOct) &&
-                                r.PingMs.Value <= 4 &&
-                                minPort5353Ping != int.MaxValue &&
-                                minPort5353Ping >= 12)
-                            {
-                                score += 500;
-                            }
-                        }
-                    }
 
                     if (score < bestScore)
                     {
@@ -784,7 +879,33 @@ namespace SandDPI
                 }
             }
 
-            // Fallback: if ICMP ping is blocked on the network, select lowest DNS latency
+            // Fallback: if ICMP ping is blocked on the network, select lowest clean DNS latency (never pick a hijacked UDP-53 responder!)
+            if (best == null)
+            {
+                int bestDns = int.MaxValue;
+                for (int i = 0; i < count; i++)
+                {
+                    DnsBenchmarkRow r = rows[i];
+                    if (r == null || !r.Success || !r.DnsMs.HasValue)
+                    {
+                        continue;
+                    }
+
+                    bool isUdp53 = string.IsNullOrEmpty(r.DnsIp) || !r.DnsIp.EndsWith(":5353", StringComparison.Ordinal);
+                    if (isUdp53 && hasWorkingPort5353 && IsSuspectedHijackedUdp53Row(r, udp53HijackDetected, trustedFirstOctets, minPort5353Ping))
+                    {
+                        continue;
+                    }
+
+                    if (r.DnsMs.Value < bestDns)
+                    {
+                        bestDns = r.DnsMs.Value;
+                        best = r;
+                    }
+                }
+            }
+
+            // Ultimate fallback if all non-5353 were excluded and 5353 somehow lacked DnsMs
             if (best == null)
             {
                 int bestDns = int.MaxValue;
@@ -893,6 +1014,50 @@ namespace SandDPI
             }
         }
 
+        private static bool SameIpv4FirstOctet(string ipA, string ipB)
+        {
+            IPAddress a;
+            IPAddress b;
+            if (!IPAddress.TryParse(ipA, out a) || !IPAddress.TryParse(ipB, out b) ||
+                a.AddressFamily != AddressFamily.InterNetwork || b.AddressFamily != AddressFamily.InterNetwork)
+            {
+                return false;
+            }
+            return a.GetAddressBytes()[0] == b.GetAddressBytes()[0];
+        }
+
+        private static bool IsSuspectedHijackedUdp53Row(
+            DnsBenchmarkRow row,
+            bool udp53HijackDetected,
+            HashSet<byte> trustedFirstOctets,
+            int minPort5353Ping)
+        {
+            if (udp53HijackDetected)
+            {
+                return true;
+            }
+            if (row == null || trustedFirstOctets == null || trustedFirstOctets.Count == 0)
+            {
+                return false;
+            }
+            IPAddress candIp;
+            if (!IPAddress.TryParse(row.ResolvedIp, out candIp) || candIp.AddressFamily != AddressFamily.InterNetwork)
+            {
+                return true;
+            }
+            byte firstOct = candIp.GetAddressBytes()[0];
+            if (!trustedFirstOctets.Contains(firstOct))
+            {
+                // Suspiciously local ISP hijack responder (<5ms DNS or <=4ms ping while 5353 ping >=12ms)
+                if ((row.DnsMs.HasValue && row.DnsMs.Value <= 4) ||
+                    (row.PingMs.HasValue && row.PingMs.Value <= 4 && minPort5353Ping != int.MaxValue && minPort5353Ping >= 12))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         public static UpdateCheckResult CheckGitHubUpdate()
         {
             UpdateCheckResult result = new UpdateCheckResult();
@@ -903,6 +1068,46 @@ namespace SandDPI
             result.DownloadUrl = null;
             result.ErrorMessage = null;
 
+            // Primary path: probe github.com/SandL0J/SandDPI/releases/latest redirect (zero GitHub API CGNAT rate-limit)
+            string probedTag;
+            bool probedNoRelease;
+            if (TryProbeGitHubLatestReleaseTag(5000, out probedTag, out probedNoRelease))
+            {
+                if (probedNoRelease)
+                {
+                    result.ErrorMessage = L.T("nt.update.no_release", "Henüz yayınlanmış sürüm bulunamadı (Sürümünüz güncel).");
+                    return result;
+                }
+
+                string latestFromWeb = NormalizeVersionString(probedTag);
+                if (!string.IsNullOrEmpty(latestFromWeb))
+                {
+                    string safeTag = Uri.EscapeDataString(probedTag);
+                    result.LatestVersion = latestFromWeb;
+                    result.HasUpdate = CompareVersionStrings(latestFromWeb, CurrentVersion) > 0;
+                    result.ReleaseUrl = "https://github.com/SandL0J/SandDPI/releases/tag/" + safeTag;
+                    result.DownloadUrl = string.Format(
+                        "https://github.com/SandL0J/SandDPI/releases/download/{0}/SandDPI-{0}-win64.zip",
+                        safeTag);
+
+                    if (!result.HasUpdate)
+                    {
+                        return result;
+                    }
+
+                    string sumsUrl = string.Format(
+                        "https://github.com/SandL0J/SandDPI/releases/download/{0}/SHA256SUMS.txt",
+                        safeTag);
+                    result.ExpectedSha256 = FetchExpectedZipSha256(sumsUrl, result.DownloadUrl);
+                    if (!string.IsNullOrEmpty(result.ExpectedSha256))
+                    {
+                        return result;
+                    }
+                    // If direct asset filename didn't match SHA256SUMS.txt (e.g. legacy naming), fall through to API JSON
+                }
+            }
+
+            // Fallback path: GitHub REST API parsed via DataContractJsonSerializer (zero regex JSON parsing)
             int statusCode;
             string body;
             int elapsedMs;
@@ -920,6 +1125,13 @@ namespace SandDPI
 
             if (!ok || statusCode != 200 || string.IsNullOrEmpty(body))
             {
+                // If web redirect already found a newer release tag, return that result gracefully even if API is rate-limited
+                if (!string.IsNullOrEmpty(result.LatestVersion))
+                {
+                    ErrorLogger.Warn("AutoUpdater", "GitHub API yedeği erişilemedi (HTTP " + statusCode + "); web sürüm etiketi kullanıldı.");
+                    return result;
+                }
+
                 if (statusCode == 404)
                 {
                     result.ErrorMessage = L.T("nt.update.no_release", "Henüz yayınlanmış sürüm bulunamadı (Sürümünüz güncel).");
@@ -937,58 +1149,204 @@ namespace SandDPI
                 return result;
             }
 
-            Match tagMatch = Regex.Match(body, "\"tag_name\"\\s*:\\s*\"([^\"]+)\"", RegexOptions.IgnoreCase);
-            if (!tagMatch.Success)
+            GitHubReleaseDto dto = null;
+            try
+            {
+                DataContractJsonSerializer serializer = new DataContractJsonSerializer(typeof(GitHubReleaseDto));
+                byte[] utf8Bytes = Encoding.UTF8.GetBytes(body);
+                using (MemoryStream ms = new MemoryStream(utf8Bytes))
+                {
+                    dto = serializer.ReadObject(ms) as GitHubReleaseDto;
+                }
+            }
+            catch (Exception ex)
+            {
+                ErrorLogger.Warn("AutoUpdater", "GitHub JSON yanıtı ayrıştırılamadı: " + ex.Message);
+                dto = null;
+            }
+
+            if (dto == null || string.IsNullOrWhiteSpace(dto.TagName))
             {
                 result.ErrorMessage = L.T("nt.update.tag_parse_err", "GitHub sürüm etiketi okunamadı.");
                 return result;
             }
 
-            string latestClean = NormalizeVersionString(tagMatch.Groups[1].Value);
+            string latestClean = NormalizeVersionString(dto.TagName);
             result.LatestVersion = latestClean;
             result.HasUpdate = CompareVersionStrings(latestClean, CurrentVersion) > 0;
 
-            Match releaseUrlMatch = Regex.Match(
-                body,
-                "\"html_url\"\\s*:\\s*\"(https://github\\.com/SandL0J/SandDPI/releases/[^\"]+)\"",
-                RegexOptions.IgnoreCase);
-            if (releaseUrlMatch.Success)
+            if (!string.IsNullOrWhiteSpace(dto.HtmlUrl))
             {
-                result.ReleaseUrl = releaseUrlMatch.Groups[1].Value;
-            }
-
-            Match zipAssetMatch = Regex.Match(
-                body,
-                "\"browser_download_url\"\\s*:\\s*\"(https://github\\.com/SandL0J/SandDPI/releases/download/[^\"]+\\.zip)\"",
-                RegexOptions.IgnoreCase);
-            if (zipAssetMatch.Success)
-            {
-                result.DownloadUrl = zipAssetMatch.Groups[1].Value;
-            }
-            else
-            {
-                Match anyAssetMatch = Regex.Match(
-                    body,
-                    "\"browser_download_url\"\\s*:\\s*\"(https://github\\.com/SandL0J/SandDPI/releases/download/[^\"]+)\"",
-                    RegexOptions.IgnoreCase);
-                result.DownloadUrl = anyAssetMatch.Success ? anyAssetMatch.Groups[1].Value : result.ReleaseUrl;
-            }
-
-            if (result.HasUpdate &&
-                !string.IsNullOrEmpty(result.DownloadUrl) &&
-                result.DownloadUrl.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
-            {
-                Match sumsMatch = Regex.Match(
-                    body,
-                    "\"browser_download_url\"\\s*:\\s*\"(https://github\\.com/SandL0J/SandDPI/releases/download/[^\"]*SHA256SUMS\\.txt)\"",
-                    RegexOptions.IgnoreCase);
-                if (sumsMatch.Success)
+                Uri htmlUri;
+                if (Uri.TryCreate(dto.HtmlUrl.Trim(), UriKind.Absolute, out htmlUri) &&
+                    IsTrustedGitHubAssetUri(htmlUri, true) &&
+                    htmlUri.AbsolutePath.StartsWith("/SandL0J/SandDPI/releases/", StringComparison.OrdinalIgnoreCase))
                 {
-                    result.ExpectedSha256 = FetchExpectedZipSha256(sumsMatch.Groups[1].Value, result.DownloadUrl);
+                    result.ReleaseUrl = dto.HtmlUrl.Trim();
                 }
             }
 
+            string win64ZipUrl = null;
+            string anyZipUrl = null;
+            string anyAssetUrl = null;
+            string shaSumsUrl = null;
+
+            if (dto.Assets != null)
+            {
+                for (int i = 0; i < dto.Assets.Length; i++)
+                {
+                    GitHubAssetDto asset = dto.Assets[i];
+                    if (asset == null || string.IsNullOrWhiteSpace(asset.BrowserDownloadUrl))
+                    {
+                        continue;
+                    }
+
+                    string url = asset.BrowserDownloadUrl.Trim();
+                    Uri assetUri;
+                    if (!Uri.TryCreate(url, UriKind.Absolute, out assetUri) || !IsTrustedGitHubAssetUri(assetUri, true))
+                    {
+                        continue;
+                    }
+
+                    string name = !string.IsNullOrWhiteSpace(asset.Name)
+                        ? asset.Name.Trim()
+                        : Path.GetFileName(assetUri.AbsolutePath ?? string.Empty);
+
+                    if (string.Equals(name, "SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
+                    {
+                        shaSumsUrl = url;
+                    }
+                    else if (name.EndsWith("win64.zip", StringComparison.OrdinalIgnoreCase))
+                    {
+                        win64ZipUrl = url;
+                    }
+                    else if (name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) && anyZipUrl == null)
+                    {
+                        anyZipUrl = url;
+                    }
+                    else if (anyAssetUrl == null)
+                    {
+                        anyAssetUrl = url;
+                    }
+                }
+            }
+
+            result.DownloadUrl = win64ZipUrl ?? anyZipUrl ?? anyAssetUrl ?? result.ReleaseUrl;
+
+            if (result.HasUpdate &&
+                !string.IsNullOrEmpty(shaSumsUrl) &&
+                !string.IsNullOrEmpty(result.DownloadUrl) &&
+                result.DownloadUrl.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            {
+                result.ExpectedSha256 = FetchExpectedZipSha256(shaSumsUrl, result.DownloadUrl);
+            }
+
             return result;
+        }
+
+        private static bool TryProbeGitHubLatestReleaseTag(int timeoutMs, out string tagName, out bool noRelease)
+        {
+            tagName = null;
+            noRelease = false;
+            EnsureTls12();
+
+            string[] methods = new string[] { "HEAD", "GET" };
+            for (int m = 0; m < methods.Length; m++)
+            {
+                try
+                {
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(GitHubLatestReleaseWebUrl);
+                    req.Method = methods[m];
+                    req.Timeout = timeoutMs;
+                    req.ReadWriteTimeout = timeoutMs;
+                    req.AllowAutoRedirect = false;
+                    req.KeepAlive = false;
+                    req.Proxy = GetUnifiedWebProxy();
+                    req.UserAgent = BrandName + "/" + CurrentVersion;
+                    req.Accept = "text/html, */*";
+
+                    HttpWebResponse resp = null;
+                    try
+                    {
+                        resp = (HttpWebResponse)req.GetResponse();
+                    }
+                    catch (WebException wex)
+                    {
+                        HttpWebResponse errResp = wex.Response as HttpWebResponse;
+                        if (errResp != null)
+                        {
+                            int errStatus = (int)errResp.StatusCode;
+                            if (errStatus == 301 || errStatus == 302 || errStatus == 303 || errStatus == 307 || errStatus == 308)
+                            {
+                                resp = errResp;
+                            }
+                            else
+                            {
+                                errResp.Close();
+                                if (errStatus == 405 && m == 0)
+                                {
+                                    continue;
+                                }
+                                return false;
+                            }
+                        }
+                        else
+                        {
+                            return false;
+                        }
+                    }
+
+                    using (resp)
+                    {
+                        int code = (int)resp.StatusCode;
+                        if (code == 405 && m == 0)
+                        {
+                            continue;
+                        }
+                        if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
+                        {
+                            string location = resp.Headers["Location"];
+                            Uri nextUri;
+                            if (string.IsNullOrWhiteSpace(location) ||
+                                !Uri.TryCreate(new Uri(GitHubLatestReleaseWebUrl), location.Trim(), out nextUri) ||
+                                !IsTrustedGitHubAssetUri(nextUri, true))
+                            {
+                                return false;
+                            }
+
+                            string path = Uri.UnescapeDataString(nextUri.AbsolutePath ?? string.Empty).TrimEnd('/');
+                            const string tagMarker = "/SandL0J/SandDPI/releases/tag/";
+                            int idx = path.IndexOf(tagMarker, StringComparison.OrdinalIgnoreCase);
+                            if (idx >= 0)
+                            {
+                                string extracted = path.Substring(idx + tagMarker.Length).Trim();
+                                if (!string.IsNullOrEmpty(extracted) && extracted.IndexOf('/') < 0)
+                                {
+                                    tagName = extracted;
+                                    return true;
+                                }
+                            }
+
+                            if (string.Equals(path, "/SandL0J/SandDPI/releases", StringComparison.OrdinalIgnoreCase))
+                            {
+                                noRelease = true;
+                                return true;
+                            }
+                            return false;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    ErrorLogger.Warn("AutoUpdater", "GitHub releases/latest kontrolü başarısız (" + methods[m] + "): " + ex.Message);
+                    if (m == 0)
+                    {
+                        continue;
+                    }
+                }
+            }
+
+            return false;
         }
 
         private static string FetchExpectedZipSha256(string checksumsUrl, string zipDownloadUrl)
@@ -1094,6 +1452,7 @@ namespace SandDPI
                     req.ReadWriteTimeout = timeoutMs;
                     req.AllowAutoRedirect = false;
                     req.KeepAlive = false;
+                    req.Proxy = GetUnifiedWebProxy();
                     req.UserAgent = BrandName + "/" + CurrentVersion;
                     req.Accept = "text/plain, */*";
 
@@ -1183,8 +1542,9 @@ namespace SandDPI
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                ErrorLogger.Warn("AutoUpdater", "GitHub doğrulama metni alınamadı: " + ex.Message);
             }
 
             return false;
@@ -1193,6 +1553,332 @@ namespace SandDPI
         public static StrategyFinderResult RunStrategyFinder(string dnsEndpointSpec, string blacklistPath, Action<string> logger = null)
         {
             return RunProgressiveStrategyFinder(dnsEndpointSpec, blacklistPath, true, null, null, logger);
+        }
+
+        private sealed class Phase1DnsCandidate
+        {
+            public string Label;
+            public string DnsEndpoint;
+            public bool UseDoh;
+            public string DohUrl;
+            public bool Passed;
+            public bool SuspectedHijack;
+            public string ResolvedIp;
+            public int LatencyMs;
+        }
+
+        private static string FormatDohLabel(string dohUrl)
+        {
+            if (string.IsNullOrEmpty(dohUrl))
+            {
+                return "DoH HTTPS";
+            }
+            if (dohUrl.IndexOf("adguard", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return "DoH HTTPS (AdGuard)";
+            }
+            if (dohUrl.IndexOf("dns.google", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                dohUrl.IndexOf("8.8.8.8", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return "DoH HTTPS (Google)";
+            }
+            return "DoH HTTPS (1.1.1.1)";
+        }
+
+        private static void StopLegacyGoodbyeDpiOnce(Action<string> logger)
+        {
+            try
+            {
+                using (ServiceController sc = new ServiceController("GoodbyeDPI"))
+                {
+                    ServiceControllerStatus st = sc.Status;
+                    if (st == ServiceControllerStatus.Running ||
+                        st == ServiceControllerStatus.StartPending ||
+                        st == ServiceControllerStatus.Paused)
+                    {
+                        SafeLog(logger, "[Sihirbaz] Eski GoodbyeDPI servisi durduruluyor...");
+                        if (sc.CanStop)
+                        {
+                            sc.Stop();
+                            sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromMilliseconds(2000));
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Service not installed or already stopped
+            }
+
+            try
+            {
+                Process[] procs = Process.GetProcessesByName("goodbyedpi");
+                if (procs != null)
+                {
+                    for (int i = 0; i < procs.Length; i++)
+                    {
+                        Process p = procs[i];
+                        if (p == null)
+                        {
+                            continue;
+                        }
+                        try
+                        {
+                            if (!p.HasExited)
+                            {
+                                SafeLog(logger, "[Sihirbaz] Çakışan goodbyedpi.exe kapatılıyor...");
+                                p.Kill();
+                                p.WaitForExit(1500);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            ErrorLogger.Warn("StrategyFinder", "goodbyedpi.exe kapatılamadı: " + ex.Message);
+                        }
+                        finally
+                        {
+                            try { p.Dispose(); } catch { }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                ErrorLogger.Warn("StrategyFinder", "GoodbyeDPI süreç kontrolü hatası: " + ex.Message);
+            }
+        }
+
+        private static void RunPhase1DnsRace(
+            string userDnsSpec,
+            Func<bool> shouldCancel,
+            Action<string> logger,
+            out string primaryDnsEndpoint,
+            out bool primaryUseDoh,
+            out string primaryDohUrl,
+            out string bestDohDnsIp,
+            out string bestDohUrl,
+            out string altDohDnsIp,
+            out string altDohUrl)
+        {
+            primaryDnsEndpoint = userDnsSpec;
+            primaryUseDoh = false;
+            primaryDohUrl = null;
+            bestDohDnsIp = "94.140.14.140";
+            bestDohUrl = "https://dns.adguard-dns.com/dns-query";
+            altDohDnsIp = "8.8.8.8";
+            altDohUrl = "https://dns.google/dns-query";
+
+            List<Phase1DnsCandidate> candidates = new List<Phase1DnsCandidate>(7);
+            candidates.Add(new Phase1DnsCandidate { Label = "UDP-53 (1.1.1.1)", DnsEndpoint = "1.1.1.1", UseDoh = false });
+            if (!string.IsNullOrEmpty(userDnsSpec) &&
+                !string.Equals(userDnsSpec, "1.1.1.1", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(userDnsSpec, "94.140.14.140:5353", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(userDnsSpec, "208.67.222.222:5353", StringComparison.OrdinalIgnoreCase))
+            {
+                candidates.Add(new Phase1DnsCandidate { Label = "Kullanıcı DNS (" + userDnsSpec + ")", DnsEndpoint = userDnsSpec, UseDoh = false });
+            }
+            candidates.Add(new Phase1DnsCandidate { Label = "AdGuard 5353", DnsEndpoint = "94.140.14.140:5353", UseDoh = false });
+            candidates.Add(new Phase1DnsCandidate { Label = "OpenDNS 5353", DnsEndpoint = "208.67.222.222:5353", UseDoh = false });
+            candidates.Add(new Phase1DnsCandidate { Label = "DoH AdGuard", DnsEndpoint = "94.140.14.140", UseDoh = true, DohUrl = "https://dns.adguard-dns.com/dns-query" });
+            candidates.Add(new Phase1DnsCandidate { Label = "DoH Cloudflare", DnsEndpoint = "1.1.1.1", UseDoh = true, DohUrl = "https://1.1.1.1/dns-query" });
+            candidates.Add(new Phase1DnsCandidate { Label = "DoH Google", DnsEndpoint = "8.8.8.8", UseDoh = true, DohUrl = "https://dns.google/dns-query" });
+
+            const int raceTimeoutMs = 1200;
+            Task[] tasks = new Task[candidates.Count];
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                Phase1DnsCandidate cand = candidates[i];
+                tasks[i] = Task.Factory.StartNew(delegate
+                {
+                    if (IsCancelled(shouldCancel))
+                    {
+                        return;
+                    }
+
+                    string ip;
+                    int ms;
+                    string err;
+                    bool ok;
+                    if (cand.UseDoh)
+                    {
+                        ok = QueryDohARecord(cand.DohUrl, "discord.com", raceTimeoutMs, shouldCancel, out ip, out ms, out err);
+                    }
+                    else
+                    {
+                        IPAddress addr;
+                        int port;
+                        if (ParseDnsEndpoint(cand.DnsEndpoint, out addr, out port))
+                        {
+                            ok = QueryDnsARecord(addr, port, "discord.com", raceTimeoutMs, out ip, out ms, out err);
+                        }
+                        else
+                        {
+                            ok = false;
+                            ip = null;
+                            ms = 0;
+                        }
+                    }
+
+                    if (ok && !string.IsNullOrEmpty(ip) && !IsBogonOrPrivateIpv4(ip) && !IsKnownIspSinkholeIpv4(ip))
+                    {
+                        cand.Passed = true;
+                        cand.ResolvedIp = ip;
+                        cand.LatencyMs = ms;
+                    }
+                    else if (ok && !string.IsNullOrEmpty(ip))
+                    {
+                        cand.Passed = false;
+                        cand.SuspectedHijack = true;
+                        cand.ResolvedIp = ip;
+                        cand.LatencyMs = ms;
+                    }
+                });
+            }
+
+            Task.WaitAll(tasks);
+
+            // Gather trusted first octets from DoH and non-standard Port 5353 resolvers
+            HashSet<byte> trustedFirstOctets = new HashSet<byte>();
+            List<Phase1DnsCandidate> cleanDohs = new List<Phase1DnsCandidate>(3);
+            List<Phase1DnsCandidate> clean5353s = new List<Phase1DnsCandidate>(2);
+            List<Phase1DnsCandidate> udp53s = new List<Phase1DnsCandidate>(2);
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                Phase1DnsCandidate c = candidates[i];
+                bool is5353 = !c.UseDoh && !string.IsNullOrEmpty(c.DnsEndpoint) && c.DnsEndpoint.EndsWith(":5353", StringComparison.Ordinal);
+                if (c.UseDoh)
+                {
+                    if (c.Passed)
+                    {
+                        cleanDohs.Add(c);
+                        IPAddress parsed;
+                        if (IPAddress.TryParse(c.ResolvedIp, out parsed) && parsed.AddressFamily == AddressFamily.InterNetwork)
+                        {
+                            trustedFirstOctets.Add(parsed.GetAddressBytes()[0]);
+                        }
+                    }
+                }
+                else if (is5353)
+                {
+                    if (c.Passed)
+                    {
+                        clean5353s.Add(c);
+                        IPAddress parsed;
+                        if (IPAddress.TryParse(c.ResolvedIp, out parsed) && parsed.AddressFamily == AddressFamily.InterNetwork)
+                        {
+                            trustedFirstOctets.Add(parsed.GetAddressBytes()[0]);
+                        }
+                    }
+                }
+                else
+                {
+                    udp53s.Add(c);
+                }
+            }
+
+            // Cross-compare UDP-53 results against DoH / 5353 to detect ISP transparent DNS hijacking
+            Phase1DnsCandidate bestCleanUdp53 = null;
+            bool detectedHijack = false;
+            for (int i = 0; i < udp53s.Count; i++)
+            {
+                Phase1DnsCandidate u = udp53s[i];
+                if (u.SuspectedHijack)
+                {
+                    detectedHijack = true;
+                    continue;
+                }
+                if (!u.Passed)
+                {
+                    continue;
+                }
+
+                if (trustedFirstOctets.Count > 0)
+                {
+                    IPAddress parsed;
+                    if (!IPAddress.TryParse(u.ResolvedIp, out parsed) ||
+                        parsed.AddressFamily != AddressFamily.InterNetwork ||
+                        !trustedFirstOctets.Contains(parsed.GetAddressBytes()[0]))
+                    {
+                        u.SuspectedHijack = true;
+                        detectedHijack = true;
+                        continue;
+                    }
+                }
+
+                if (bestCleanUdp53 == null || u.LatencyMs < bestCleanUdp53.LatencyMs)
+                {
+                    bestCleanUdp53 = u;
+                }
+            }
+
+            clean5353s.Sort(delegate(Phase1DnsCandidate a, Phase1DnsCandidate b) { return a.LatencyMs.CompareTo(b.LatencyMs); });
+            cleanDohs.Sort(delegate(Phase1DnsCandidate a, Phase1DnsCandidate b) { return a.LatencyMs.CompareTo(b.LatencyMs); });
+
+            if (cleanDohs.Count > 0)
+            {
+                bestDohDnsIp = cleanDohs[0].DnsEndpoint;
+                bestDohUrl = cleanDohs[0].DohUrl;
+                if (cleanDohs.Count > 1)
+                {
+                    altDohDnsIp = cleanDohs[1].DnsEndpoint;
+                    altDohUrl = cleanDohs[1].DohUrl;
+                }
+            }
+
+            if (bestCleanUdp53 != null && !detectedHijack)
+            {
+                primaryDnsEndpoint = bestCleanUdp53.DnsEndpoint;
+                primaryUseDoh = false;
+                primaryDohUrl = null;
+                SafeLog(logger, string.Format("[Sihirbaz Faz 1] Temiz UDP-53 DNS doğrulandı: {0} ({1} ms).", primaryDnsEndpoint, bestCleanUdp53.LatencyMs));
+            }
+            else if (clean5353s.Count > 0)
+            {
+                primaryDnsEndpoint = clean5353s[0].DnsEndpoint;
+                primaryUseDoh = false;
+                primaryDohUrl = null;
+                SafeLog(logger, string.Format(
+                    "[Sihirbaz Faz 1] {0} -> Temiz Port 5353 DNS seçildi: {1} ({2} ms).",
+                    detectedHijack ? "ISS UDP-53 hijacking algılandı" : "UDP-53 yanıt vermedi",
+                    primaryDnsEndpoint,
+                    clean5353s[0].LatencyMs));
+            }
+            else if (cleanDohs.Count > 0)
+            {
+                primaryDnsEndpoint = cleanDohs[0].DnsEndpoint;
+                primaryUseDoh = true;
+                primaryDohUrl = cleanDohs[0].DohUrl;
+                SafeLog(logger, string.Format(
+                    "[Sihirbaz Faz 1] UDP DNS engelli -> Doğrulanmış şifreli DoH seçildi: {0} ({1} ms).",
+                    FormatDohLabel(primaryDohUrl),
+                    cleanDohs[0].LatencyMs));
+            }
+            else
+            {
+                primaryDnsEndpoint = "94.140.14.140:5353";
+                primaryUseDoh = false;
+                primaryDohUrl = null;
+                SafeLog(logger, "[Sihirbaz Faz 1] DNS yarışında net yanıt alınamadı; varsayılan 94.140.14.140:5353 ile devam ediliyor.");
+            }
+        }
+
+        private static void WaitCancelAware(int milliseconds, Func<bool> shouldCancel)
+        {
+            if (milliseconds <= 0)
+            {
+                return;
+            }
+            Stopwatch sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < milliseconds)
+            {
+                if (IsCancelled(shouldCancel))
+                {
+                    return;
+                }
+                int rem = milliseconds - (int)sw.ElapsedMilliseconds;
+                Thread.Sleep(rem > 40 ? 40 : (rem > 0 ? rem : 1));
+            }
         }
 
         public static StrategyFinderResult RunProgressiveStrategyFinder(
@@ -1217,96 +1903,230 @@ namespace SandDPI
                 userDnsSpec = "1.1.1.1";
             }
 
-            // Quick DNS sanity pre-check: if user's UDP 53 DNS is blocked/poisoned by ISP, pick a clean Port 5353 DNS for light tiers too
-            string lightTierDns = ResolveCleanLightTierDns(userDnsSpec, logger);
+            StrategyFinderResult finalResult = new StrategyFinderResult();
+            finalResult.Success = false;
+            finalResult.Cancelled = false;
+            finalResult.StoppedEarlyOnLightest = false;
+            finalResult.IsOffline = false;
+            finalResult.IsCaptivePortal = false;
+            finalResult.AlreadyUnblocked = false;
+            finalResult.IsPartialSuccess = false;
+            finalResult.RecommendedTierNumber = 2;
+            finalResult.RecommendedMode = DpiMode.ZeroStutterAutoTtl;
+            finalResult.RecommendedProfileName = L.T("nt.tier3.name", "Kademe 2: Akıllı Dengeli (Önerilen)");
+            finalResult.RecommendedSpeedImpact = L.T("nt.tier3.impact", "Sıfır Takılma (Dengeli)");
+            finalResult.RecommendedDnsEndpoint = userDnsSpec;
+            finalResult.RecommendedUseDohProxy = false;
+            finalResult.RecommendedDohEndpointUrl = null;
+            finalResult.RecommendedBlockQuicInitial = true;
+            finalResult.Rows = new List<StrategyTestRow>(5);
+
+            // =========================================================================
+            // PHASE 0 (<=1s): Internet / Captive Portal + Already-Unblocked check
+            // =========================================================================
+            SafeLog(logger, "[Sihirbaz Faz 0] İnternet bağlantısı, captive portal ve doğrudan erişim kontrol ediliyor...");
+            if (IsCancelled(shouldCancel))
+            {
+                finalResult.Cancelled = true;
+                finalResult.Details = "Tarama kullanıcı tarafından durduruldu.";
+                return finalResult;
+            }
+
+            bool isOnline;
+            bool isCaptivePortal;
+            string basicNetDetail;
+            ProbeBasicInternetAndCaptivePortal(900, shouldCancel, out isOnline, out isCaptivePortal, out basicNetDetail);
+
+            if (IsCancelled(shouldCancel))
+            {
+                finalResult.Cancelled = true;
+                finalResult.Details = "Tarama kullanıcı tarafından durduruldu.";
+                return finalResult;
+            }
+
+            if (isCaptivePortal)
+            {
+                finalResult.IsCaptivePortal = true;
+                finalResult.Success = false;
+                finalResult.Details = L.T("nt.wizard.captive_portal", "Wi-Fi giriş ekranı (Captive Portal) algılandı. Önce tarayıcıdan ağa giriş yapın, ardından tekrar deneyin.");
+                SafeLog(logger, "[Sihirbaz Faz 0] " + finalResult.Details);
+                return finalResult;
+            }
+
+            if (!isOnline)
+            {
+                finalResult.IsOffline = true;
+                finalResult.Success = false;
+                finalResult.Details = L.T("nt.wizard.offline", "İnternet bağlantısı algılanamadı (çevrimdışı). Ağ bağlantınızı kontrol edin.");
+                SafeLog(logger, "[Sihirbaz Faz 0] " + finalResult.Details);
+                return finalResult;
+            }
+
+            // Test Roblox + Discord WITHOUT DPI (1200ms cap)
+            int directPassed;
+            int directTotal;
+            int directAvgMs;
+            string directSummary;
+            ProbeLiveHttpsTargets(
+                1200,
+                true,
+                new string[] { "www.roblox.com", "discord.com" },
+                shouldCancel,
+                out directPassed,
+                out directTotal,
+                out directAvgMs,
+                out directSummary);
+
+            if (IsCancelled(shouldCancel))
+            {
+                finalResult.Cancelled = true;
+                finalResult.Details = "Tarama kullanıcı tarafından durduruldu.";
+                return finalResult;
+            }
+
+            if (directTotal == 2 && directPassed == 2)
+            {
+                StrategyTestRow directRow = new StrategyTestRow();
+                directRow.TierNumber = 0;
+                directRow.Mode = DpiMode.PureFragmentation;
+                directRow.ProfileName = L.T("nt.wizard.direct_ok_name", "Doğrudan Erişim (DPI Gerekmiyor)");
+                directRow.SpeedImpact = "%0 Hız Etkisi";
+                directRow.DnsEndpoint = userDnsSpec;
+                directRow.DnsSummary = userDnsSpec;
+                directRow.UseDohProxy = false;
+                directRow.BlockQuicInitial = true;
+                directRow.PassedCount = directPassed;
+                directRow.TotalCount = directTotal;
+                directRow.AvgHandshakeMs = directAvgMs;
+                directRow.Success = true;
+                directRow.SelectedAsWinner = true;
+                directRow.Summary = string.Format("{0}/{1} hedef ({2} ms) — {3}", directPassed, directTotal, directAvgMs, directSummary);
+
+                finalResult.Rows.Add(directRow);
+                finalResult.AlreadyUnblocked = true;
+                finalResult.Success = true;
+                finalResult.StoppedEarlyOnLightest = true;
+                finalResult.RecommendedTierNumber = 1;
+                finalResult.RecommendedMode = DpiMode.PureFragmentation;
+                finalResult.RecommendedProfileName = directRow.ProfileName;
+                finalResult.RecommendedSpeedImpact = directRow.SpeedImpact;
+                finalResult.RecommendedDnsEndpoint = userDnsSpec;
+                finalResult.Details = L.FWithFallback(
+                    "nt.wizard.already_unblocked_fmt",
+                    "Roblox ve Discord zaten engelsiz erişilebilir durumda ({0} ms). DPI bypass gerekmiyor.",
+                    directAvgMs);
+                SafeTierCallback(onTierCompleted, directRow, 1, 1);
+                SafeLog(logger, "[Sihirbaz Faz 0] " + finalResult.Details);
+                return finalResult;
+            }
+
+            // =========================================================================
+            // PHASE 1 (<=1.5s): Stop legacy GoodbyeDPI ONCE + Parallel DNS/DoH Race
+            // =========================================================================
+            StopLegacyGoodbyeDpiOnce(logger);
+            if (IsCancelled(shouldCancel))
+            {
+                finalResult.Cancelled = true;
+                finalResult.Details = "Tarama kullanıcı tarafından durduruldu.";
+                return finalResult;
+            }
+
+            string phase1Dns;
+            bool phase1UseDoh;
+            string phase1DohUrl;
+            string bestDohIp;
+            string bestDohUrl;
+            string altDohIp;
+            string altDohUrl;
+            RunPhase1DnsRace(
+                userDnsSpec,
+                shouldCancel,
+                logger,
+                out phase1Dns,
+                out phase1UseDoh,
+                out phase1DohUrl,
+                out bestDohIp,
+                out bestDohUrl,
+                out altDohIp,
+                out altDohUrl);
+
+            if (IsCancelled(shouldCancel))
+            {
+                finalResult.Cancelled = true;
+                finalResult.Details = "Tarama kullanıcı tarafından durduruldu.";
+                return finalResult;
+            }
+
+            // =========================================================================
+            // PHASE 2 (2-9s): 4 non-redundant tiers (never overwrites user Scope)
+            // =========================================================================
+            ProgressiveTierEntry tier4 = !phase1UseDoh
+                ? new ProgressiveTierEntry(
+                    4,
+                    DpiMode.SuperonlineBadSeq,
+                    L.T("nt.tier6.name", "Kademe 4: Maksimum Kalkan (Tam Güç + Şifreli DoH)"),
+                    L.T("nt.tier6.impact", "Maksimum Kalkan (DoH)"),
+                    bestDohIp,
+                    true,
+                    bestDohUrl,
+                    true)
+                : new ProgressiveTierEntry(
+                    4,
+                    DpiMode.ClassicFixedTtl5,
+                    L.T("nt.tier4.doh_classic_name", "Kademe 4: Klasik Sabit TTL 5 + Yedek DoH"),
+                    L.T("nt.tier4.doh_classic_impact", "Klasik TTL 5 (DoH)"),
+                    altDohIp,
+                    true,
+                    altDohUrl,
+                    true);
 
             ProgressiveTierEntry[] tiers = new ProgressiveTierEntry[]
             {
                 new ProgressiveTierEntry(
                     1,
-                    DpiMode.FilteredRobloxDiscord,
-                    L.T("nt.tier1.name", "Kademe 1: Seçili Siteler (Liste Modu)"),
-                    L.T("nt.tier1.impact", "%0 Hız Etkisi (En Hafif)"),
-                    lightTierDns,
-                    false,
-                    null,
+                    DpiMode.PureFragmentation,
+                    L.T("nt.tier2.name", "Kademe 1: Hafif & Hızlı (%0 Kayıp)"),
+                    L.T("nt.tier2.impact", "%0 Hız Etkisi (En Hafif)"),
+                    phase1Dns,
+                    phase1UseDoh,
+                    phase1DohUrl,
                     true),
                 new ProgressiveTierEntry(
                     2,
-                    DpiMode.PureFragmentation,
-                    L.T("nt.tier2.name", "Kademe 2: Hafif & Hızlı (%0 Kayıp)"),
-                    L.T("nt.tier2.impact", "%0 Hız Etkisi (Çok Hafif)"),
-                    lightTierDns,
-                    false,
-                    null,
+                    DpiMode.ZeroStutterAutoTtl,
+                    L.T("nt.tier3.name", "Kademe 2: Akıllı Dengeli (Önerilen)"),
+                    L.T("nt.tier3.impact", "Sıfır Takılma (Dengeli)"),
+                    phase1Dns,
+                    phase1UseDoh,
+                    phase1DohUrl,
                     true),
                 new ProgressiveTierEntry(
                     3,
-                    DpiMode.ZeroStutterAutoTtl,
-                    L.T("nt.tier3.name", "Kademe 3: Akıllı Dengeli (Önerilen)"),
-                    L.T("nt.tier3.impact", "Sıfır Takılma (Dengeli)"),
-                    lightTierDns,
-                    false,
-                    null,
-                    true),
-                new ProgressiveTierEntry(
-                    4,
-                    DpiMode.ZeroStutterAutoTtl,
-                    L.T("nt.tier4.name", "Kademe 4: Akıllı Dengeli + Alternatif DNS (5353)"),
-                    L.T("nt.tier4.impact", "Dengeli (Port 5353)"),
-                    "208.67.222.222:5353",
-                    false,
-                    null,
-                    true),
-                new ProgressiveTierEntry(
-                    5,
                     DpiMode.SuperonlineBadSeq,
-                    L.T("nt.tier5.name", "Kademe 5: Tam Güç (Katı ISS + 5353 DNS)"),
+                    L.T("nt.tier5.name", "Kademe 3: Tam Güç (Katı ISS)"),
                     L.T("nt.tier5.impact", "Tam Güç (Katı ISS)"),
-                    "94.140.14.140:5353",
-                    false,
-                    null,
+                    phase1Dns,
+                    phase1UseDoh,
+                    phase1DohUrl,
                     true),
-                new ProgressiveTierEntry(
-                    6,
-                    DpiMode.SuperonlineBadSeq,
-                    L.T("nt.tier6.name", "Kademe 6: Maksimum Kalkan (Tam Güç + Şifreli DoH)"),
-                    L.T("nt.tier6.impact", "Maksimum Kalkan (DoH)"),
-                    "1.1.1.1",
-                    true,
-                    "https://1.1.1.1/dns-query",
-                    true)
+                tier4
             };
 
             SafeLog(logger, string.Format(
-                "[Sihirbaz] Kademeli en hafif ayar taraması başlatılıyor (Hafif Kademe DNS: {0}, Erken Durdurma: {1})...",
-                lightTierDns,
+                "[Sihirbaz Faz 2] 4 kademeli hızlı tarama başlatılıyor (DNS: {0}, Erken Durdurma: {1})...",
+                phase1UseDoh ? FormatDohLabel(phase1DohUrl) : phase1Dns,
                 stopOnFirstPass ? "Açık" : "Kapalı"));
-
-            StrategyFinderResult finalResult = new StrategyFinderResult();
-            finalResult.Success = false;
-            finalResult.Cancelled = false;
-            finalResult.StoppedEarlyOnLightest = false;
-            finalResult.RecommendedTierNumber = 3;
-            finalResult.RecommendedMode = DpiMode.ZeroStutterAutoTtl;
-            finalResult.RecommendedProfileName = tiers[2].ProfileName;
-            finalResult.RecommendedSpeedImpact = tiers[2].SpeedImpact;
-            finalResult.RecommendedDnsEndpoint = userDnsSpec;
-            finalResult.RecommendedUseDohProxy = false;
-            finalResult.RecommendedDohEndpointUrl = null;
-            finalResult.RecommendedBlockQuicInitial = true;
-            finalResult.Rows = new List<StrategyTestRow>(tiers.Length);
 
             StrategyTestRow bestRow = null;
             string excludePath = ResolveFilePathInAppOrCwd(Path.Combine("lists", "exclude_whitelist.txt"));
-            string tempProbeListPath = EnsureCompleteProbeBlacklistPath(blacklistPath);
-            int prevDnsRefreshTimeout = ServicePointManager.DnsRefreshTimeout;
+            bool probeListIsTemp;
+            string tempProbeListPath = EnsureCompleteProbeBlacklistPath(blacklistPath, out probeListIsTemp);
 
             try
             {
                 for (int i = 0; i < tiers.Length; i++)
                 {
-                    if (shouldCancel != null && shouldCancel())
+                    if (IsCancelled(shouldCancel))
                     {
                         finalResult.Cancelled = true;
                         SafeLog(logger, "[Sihirbaz] Tarama kullanıcı tarafından iptal edildi.");
@@ -1325,7 +2145,7 @@ namespace SandDPI
                     row.UseDohProxy = tier.UseDohProxy;
                     row.DohEndpointUrl = tier.DohEndpointUrl;
                     row.BlockQuicInitial = tier.BlockQuicInitial;
-                    row.DnsSummary = tier.UseDohProxy ? "DoH HTTPS (1.1.1.1)" : tier.DnsEndpoint;
+                    row.DnsSummary = tier.UseDohProxy ? FormatDohLabel(tier.DohEndpointUrl) : tier.DnsEndpoint;
                     row.PassedCount = 0;
                     row.TotalCount = 4;
                     row.AvgHandshakeMs = 0;
@@ -1382,28 +2202,32 @@ namespace SandDPI
                         }
                         else
                         {
-                            // Flush OS DNS cache AFTER WinDivert is actively capturing so probes never get stale ISP-poisoned IPs
                             FlushDnsCacheFast();
-                            Thread.Sleep(220);
+                            WaitCancelAware(120, shouldCancel);
 
-                            int probeTimeout = tier.UseDohProxy ? 4500 : 3500;
-                            int passedCount;
-                            int totalCount;
-                            int avgMs;
-                            string probeDetails;
-                            ProbeLiveHttpsTargets(probeTimeout, true, out passedCount, out totalCount, out avgMs, out probeDetails);
+                            if (!IsCancelled(shouldCancel))
+                            {
+                                // Single hard 2500ms Stopwatch deadline per tier with <200ms cancel responsiveness
+                                const int tierHardDeadlineMs = 2500;
+                                int passedCount;
+                                int totalCount;
+                                int avgMs;
+                                string probeDetails;
+                                ProbeLiveHttpsTargets(tierHardDeadlineMs, true, null, shouldCancel, out passedCount, out totalCount, out avgMs, out probeDetails);
 
-                            row.PassedCount = passedCount;
-                            row.TotalCount = totalCount;
-                            row.AvgHandshakeMs = avgMs;
-                            row.Success = totalCount > 0 && passedCount == totalCount;
-                            row.Summary = L.FWithFallback("nt.wizard.row_summary_fmt", "{0}/{1} hedef ({2} ms) — {3}", passedCount, totalCount, avgMs, probeDetails);
+                                row.PassedCount = passedCount;
+                                row.TotalCount = totalCount;
+                                row.AvgHandshakeMs = avgMs;
+                                row.Success = totalCount > 0 && passedCount == totalCount;
+                                row.Summary = L.FWithFallback("nt.wizard.row_summary_fmt", "{0}/{1} hedef ({2} ms) — {3}", passedCount, totalCount, avgMs, probeDetails);
 
-                            SafeLog(logger, string.Format("[Sihirbaz] {0} -> {1}", tier.ProfileName, row.Summary));
+                                SafeLog(logger, string.Format("[Sihirbaz] {0} -> {1}", tier.ProfileName, row.Summary));
+                            }
                         }
                     }
                     catch (Exception ex)
                     {
+                        ErrorLogger.Warn("StrategyFinder", "Kademe testi hatası (" + tier.ProfileName + "): " + ex.Message);
                         row.Summary = SanitizePathText(ex.Message);
                         SafeLog(logger, string.Format("[Sihirbaz] {0} -> Hata: {1}", tier.ProfileName, row.Summary));
                     }
@@ -1411,13 +2235,19 @@ namespace SandDPI
                     {
                         if (started)
                         {
-                            try { tempEngine.Stop(); } catch { }
+                            try { tempEngine.Stop(); } catch (Exception ex) { ErrorLogger.Warn("StrategyFinder", "Geçici motor durdurma hatası: " + ex.Message); }
                         }
                         try { tempEngine.Dispose(); } catch { }
-                        if (started && (shouldCancel == null || !shouldCancel()))
+                        if (started && !IsCancelled(shouldCancel))
                         {
-                            Thread.Sleep(150);
+                            WaitCancelAware(80, shouldCancel);
                         }
+                    }
+
+                    if (IsCancelled(shouldCancel))
+                    {
+                        finalResult.Cancelled = true;
+                        break;
                     }
 
                     if (row.PassedCount > 0 && IsBetterStrategyCandidate(row, bestRow))
@@ -1446,17 +2276,33 @@ namespace SandDPI
             }
             finally
             {
-                if (!string.IsNullOrEmpty(tempProbeListPath) &&
-                    !string.Equals(tempProbeListPath, blacklistPath, StringComparison.OrdinalIgnoreCase))
+                if (probeListIsTemp && !string.IsNullOrEmpty(tempProbeListPath))
                 {
-                    try { File.Delete(tempProbeListPath); } catch { }
-                }
-                try
-                {
-                    ServicePointManager.DnsRefreshTimeout = prevDnsRefreshTimeout;
-                }
-                catch
-                {
+                    try
+                    {
+                        string tempDir = Path.GetDirectoryName(tempProbeListPath);
+                        if (File.Exists(tempProbeListPath))
+                        {
+                            File.Delete(tempProbeListPath);
+                        }
+                        if (!string.IsNullOrEmpty(tempDir) && Directory.Exists(tempDir))
+                        {
+                            string dirName = Path.GetFileName(tempDir);
+                            string parentDir = Path.GetDirectoryName(tempDir);
+                            string parentName = !string.IsNullOrEmpty(parentDir) ? Path.GetFileName(parentDir) : string.Empty;
+                            bool isProbeGuidDir =
+                                string.Equals(parentName, "probe", StringComparison.OrdinalIgnoreCase) ||
+                                (!string.IsNullOrEmpty(dirName) && dirName.StartsWith("probe_", StringComparison.OrdinalIgnoreCase));
+                            if (isProbeGuidDir)
+                            {
+                                Directory.Delete(tempDir, true);
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        ErrorLogger.Warn("StrategyFinder", "Geçici probe klasörü temizlenemedi: " + ex.Message);
+                    }
                 }
             }
 
@@ -1472,7 +2318,7 @@ namespace SandDPI
                     ? L.FWithFallback("nt.wizard.cancelled_count_fmt", "Tarama kullanıcı tarafından durduruldu ({0}/{1} kademe test edildi).", finalResult.Rows.Count, tiers.Length)
                     : "Tarama kullanıcı tarafından durduruldu.";
             }
-            else if (bestRow != null)
+            else if (bestRow != null && (bestRow.Success || bestRow.PassedCount >= 3))
             {
                 for (int r = 0; r < finalResult.Rows.Count; r++)
                 {
@@ -1481,6 +2327,7 @@ namespace SandDPI
                 bestRow.SelectedAsWinner = true;
 
                 finalResult.Success = bestRow.Success;
+                finalResult.IsPartialSuccess = !bestRow.Success && bestRow.PassedCount >= 3;
                 finalResult.RecommendedTierNumber = bestRow.TierNumber;
                 finalResult.RecommendedMode = bestRow.Mode;
                 finalResult.RecommendedProfileName = bestRow.ProfileName;
@@ -1506,6 +2353,26 @@ namespace SandDPI
                         bestRow.TotalCount,
                         bestRow.ProfileName,
                         bestRow.DnsSummary);
+            }
+            else if (bestRow != null)
+            {
+                finalResult.Success = false;
+                finalResult.IsPartialSuccess = false;
+                finalResult.RecommendedTierNumber = bestRow.TierNumber;
+                finalResult.RecommendedMode = bestRow.Mode;
+                finalResult.RecommendedProfileName = bestRow.ProfileName;
+                finalResult.RecommendedSpeedImpact = bestRow.SpeedImpact;
+                finalResult.RecommendedDnsEndpoint = bestRow.DnsEndpoint;
+                finalResult.RecommendedUseDohProxy = bestRow.UseDohProxy;
+                finalResult.RecommendedDohEndpointUrl = bestRow.DohEndpointUrl;
+                finalResult.RecommendedBlockQuicInitial = bestRow.BlockQuicInitial;
+                finalResult.Details = L.FWithFallback(
+                    "nt.wizard.partial_fmt",
+                    "Kısmi erişim ({0}/{1} hedef) — En iyi sonuç: {2} | DNS: {3}. Antivirüs/ağ kısıtlaması olabilir.",
+                    bestRow.PassedCount,
+                    bestRow.TotalCount,
+                    bestRow.ProfileName,
+                    bestRow.DnsSummary);
             }
             else
             {
@@ -1810,6 +2677,122 @@ namespace SandDPI
             return "DEFAULT";
         }
 
+        private sealed class LivePingEndpointCache
+        {
+            public IPAddress Ip;
+            public bool PreferTcp443;
+            public DateTime ExpiresUtc;
+        }
+
+        private static readonly object LivePingCacheLock = new object();
+        private static readonly Dictionary<string, LivePingEndpointCache> LivePingCache =
+            new Dictionary<string, LivePingEndpointCache>(StringComparer.OrdinalIgnoreCase);
+
+        public static void ClearLivePingCache()
+        {
+            lock (LivePingCacheLock)
+            {
+                LivePingCache.Clear();
+            }
+        }
+
+        /// <summary>
+        /// Ultra-lightweight single-probe live ping (caches resolved IPv4 &amp; working method for 60s)
+        /// for smooth 2-second UI telemetry with near-zero CPU/network overhead.
+        /// </summary>
+        public static bool MeasureLiveHostPing(string hostOrIp, int timeoutMs, out int? pingMs)
+        {
+            pingMs = null;
+            if (string.IsNullOrWhiteSpace(hostOrIp))
+            {
+                return false;
+            }
+            if (timeoutMs < 200)
+            {
+                timeoutMs = 600;
+            }
+
+            string key = hostOrIp.Trim();
+            IPAddress targetIp = null;
+            bool preferTcp = false;
+            DateTime nowUtc = DateTime.UtcNow;
+
+            lock (LivePingCacheLock)
+            {
+                LivePingEndpointCache entry;
+                if (LivePingCache.TryGetValue(key, out entry) && entry != null && entry.Ip != null && nowUtc < entry.ExpiresUtc)
+                {
+                    targetIp = entry.Ip;
+                    preferTcp = entry.PreferTcp443;
+                }
+            }
+
+            if (targetIp == null)
+            {
+                targetIp = ResolveIpv4Address(key, 1500);
+                if (targetIp == null)
+                {
+                    return false;
+                }
+                lock (LivePingCacheLock)
+                {
+                    LivePingCache[key] = new LivePingEndpointCache
+                    {
+                        Ip = targetIp,
+                        PreferTcp443 = false,
+                        ExpiresUtc = nowUtc.AddSeconds(60)
+                    };
+                }
+            }
+
+            if (!preferTcp)
+            {
+                try
+                {
+                    using (Ping ping = new Ping())
+                    {
+                        PingReply reply = ping.Send(targetIp, timeoutMs);
+                        if (reply != null && reply.Status == IPStatus.Success)
+                        {
+                            pingMs = (int)reply.RoundtripTime;
+                            return true;
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            int? tcpAvg;
+            int? tcpJitter;
+            double tcpLoss;
+            if (MeasureTcpPingStats(targetIp, 443, 1, timeoutMs, out tcpAvg, out tcpJitter, out tcpLoss) && tcpAvg.HasValue)
+            {
+                pingMs = tcpAvg.Value;
+                if (!preferTcp)
+                {
+                    lock (LivePingCacheLock)
+                    {
+                        LivePingCache[key] = new LivePingEndpointCache
+                        {
+                            Ip = targetIp,
+                            PreferTcp443 = true,
+                            ExpiresUtc = DateTime.UtcNow.AddSeconds(60)
+                        };
+                    }
+                }
+                return true;
+            }
+
+            // Cached IP/method failed — clear cache so next tick resolves fresh DNS
+            lock (LivePingCacheLock)
+            {
+                LivePingCache.Remove(key);
+            }
+            return false;
+        }
+
         public static bool MeasureHostPingStats(
             string hostOrIp,
             int count,
@@ -1882,19 +2865,16 @@ namespace SandDPI
                     }
                 }
 
-                packetLossPercent = Math.Round(((count - successCount) * 100.0) / count, 1, MidpointRounding.AwayFromZero);
-
                 if (successCount > 0)
                 {
+                    packetLossPercent = Math.Round(((count - successCount) * 100.0) / count, 1, MidpointRounding.AwayFromZero);
                     avgPingMs = (int)Math.Round((double)sumRtt / successCount, MidpointRounding.AwayFromZero);
                     jitterMs = successCount == 1 ? 0 : (maxRtt - minRtt);
                     return true;
                 }
 
-                avgPingMs = null;
-                jitterMs = null;
-                packetLossPercent = 100.0;
-                return false;
+                // Fallback to TCP:443 SYN/SYN-ACK RTT when IPv4 ICMP is blocked/dropped by ISP or firewall
+                return MeasureTcpPingStats(targetIp, 443, count, timeoutMs, out avgPingMs, out jitterMs, out packetLossPercent);
             }
             catch
             {
@@ -1905,10 +2885,498 @@ namespace SandDPI
             }
         }
 
+        private static bool MeasureTcpPingStats(
+            IPAddress targetIp,
+            int port,
+            int count,
+            int timeoutMs,
+            out int? avgPingMs,
+            out int? jitterMs,
+            out double packetLossPercent)
+        {
+            avgPingMs = null;
+            jitterMs = null;
+            packetLossPercent = 100.0;
+
+            int successCount = 0;
+            long sumRtt = 0;
+            int minRtt = int.MaxValue;
+            int maxRtt = int.MinValue;
+
+            for (int i = 0; i < count; i++)
+            {
+                TcpClient tcp = null;
+                try
+                {
+                    tcp = new TcpClient(targetIp.AddressFamily);
+                    Stopwatch sw = Stopwatch.StartNew();
+                    Exception connectErr;
+                    if (ConnectTcpWithDeadline(tcp, targetIp, port, sw, timeoutMs, null, out connectErr))
+                    {
+                        sw.Stop();
+                        int rtt = (int)sw.ElapsedMilliseconds;
+                        sumRtt += rtt;
+                        if (rtt < minRtt) minRtt = rtt;
+                        if (rtt > maxRtt) maxRtt = rtt;
+                        successCount++;
+                    }
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    if (tcp != null)
+                    {
+                        try { tcp.Close(); } catch { }
+                    }
+                }
+            }
+
+            packetLossPercent = Math.Round(((count - successCount) * 100.0) / count, 1, MidpointRounding.AwayFromZero);
+            if (successCount > 0)
+            {
+                avgPingMs = (int)Math.Round((double)sumRtt / successCount, MidpointRounding.AwayFromZero);
+                jitterMs = successCount == 1 ? 0 : (maxRtt - minRtt);
+                return true;
+            }
+
+            avgPingMs = null;
+            jitterMs = null;
+            packetLossPercent = 100.0;
+            return false;
+        }
+
+        public static bool DisableLegacyGoodbyeDpiService()
+        {
+            bool ok = true;
+            try
+            {
+                Process[] procs = Process.GetProcessesByName("goodbyedpi");
+                if (procs != null)
+                {
+                    for (int i = 0; i < procs.Length; i++)
+                    {
+                        Process proc = procs[i];
+                        if (proc == null)
+                        {
+                            continue;
+                        }
+                        try
+                        {
+                            if (!proc.HasExited)
+                            {
+                                proc.Kill();
+                                proc.WaitForExit(1500);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            ErrorLogger.Warn("NetworkReset", "goodbyedpi.exe sonlandırılamadı: " + ex.Message);
+                        }
+                        finally
+                        {
+                            try { proc.Dispose(); } catch { }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                ErrorLogger.Warn("NetworkReset", "GoodbyeDPI süreçleri sorgulanamadı: " + ex.Message);
+            }
+
+            try
+            {
+                string scPath = Path.Combine(Environment.SystemDirectory, "sc.exe");
+                string stdout;
+                string stderr;
+                int stopCode = RunProcessCapture(scPath, "stop GoodbyeDPI", 4000, out stdout, out stderr);
+                if (stopCode != 0 && stopCode != 1060 && stopCode != 1062)
+                {
+                    ErrorLogger.Warn("NetworkReset", "sc stop GoodbyeDPI kodu: " + stopCode);
+                }
+
+                int cfgCode = RunProcessCapture(scPath, "config GoodbyeDPI start= disabled", 4000, out stdout, out stderr);
+                // 0 = disabled, 1060 = service does not exist (already absent)
+                if (cfgCode != 0 && cfgCode != 1060)
+                {
+                    ErrorLogger.Warn("NetworkReset", "sc config GoodbyeDPI start= disabled kodu: " + cfgCode);
+                    ok = false;
+                }
+            }
+            catch (Exception ex)
+            {
+                ErrorLogger.Error("NetworkReset", "GoodbyeDPI servisi devre dışı bırakılamadı", ex);
+                ok = false;
+            }
+
+            return ok;
+        }
+
+        public static NetworkResetResult ResetNetworkState(bool fullUninstall, Action<string> progress = null)
+        {
+            NetworkResetResult result = new NetworkResetResult();
+            result.Success = true;
+            result.InternetReachable = false;
+
+            Action<string> reportStep = delegate(string msg)
+            {
+                if (string.IsNullOrEmpty(msg))
+                {
+                    return;
+                }
+                result.Steps.Add(msg);
+                SafeLog(progress, msg);
+            };
+
+            ErrorLogger.Info("NetworkReset", "Ağ sıfırlama başlatıldı (fullUninstall=" + fullUninstall + ")");
+
+            // 1. Stop (and optionally delete) stuck WinDivert / WinDivert14 kernel driver services
+            string scPath = Path.Combine(Environment.SystemDirectory, "sc.exe");
+            string[] driverNames = new string[] { "WinDivert", "WinDivert14" };
+            for (int i = 0; i < driverNames.Length; i++)
+            {
+                string drv = driverNames[i];
+                try
+                {
+                    string stdout;
+                    string stderr;
+                    int stopCode = RunProcessCapture(scPath, "stop " + drv, 4000, out stdout, out stderr);
+                    if (stopCode == 0)
+                    {
+                        reportStep(string.Format("{0} sürücü servisi durduruldu.", drv));
+                    }
+                    else if (stopCode == 1062)
+                    {
+                        reportStep(string.Format("{0} sürücü servisi zaten durdurulmuş.", drv));
+                    }
+                    else if (stopCode != 1060)
+                    {
+                        ErrorLogger.Warn("NetworkReset", string.Format("sc stop {0} başarısız (kod {1})", drv, stopCode));
+                        reportStep(string.Format("{0} durdurma uyarısı (kod {1}).", drv, stopCode));
+                    }
+
+                    if (fullUninstall)
+                    {
+                        Thread.Sleep(200);
+                        int delCode = RunProcessCapture(scPath, "delete " + drv, 4000, out stdout, out stderr);
+                        if (delCode == 0)
+                        {
+                            reportStep(string.Format("{0} sürücü servisi kaldırıldı.", drv));
+                        }
+                        else if (delCode != 1060 && delCode != 1072)
+                        {
+                            ErrorLogger.Warn("NetworkReset", string.Format("sc delete {0} başarısız (kod {1})", drv, delCode));
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    ErrorLogger.Warn("NetworkReset", drv + " servisi yönetilemedi: " + ex.Message);
+                    reportStep(string.Format("{0} servisi kontrol edilemedi: {1}", drv, SanitizePathText(ex.Message)));
+                }
+            }
+
+            // 2. Flush OS DNS cache and check Dnscache service state
+            bool dnsFlushed = FlushDnsCacheFast();
+            if (!dnsFlushed)
+            {
+                dnsFlushed = FlushDnsCache(null);
+            }
+            reportStep(dnsFlushed ? "Windows DNS önbelleği temizlendi." : "Windows DNS önbelleği temizlenemedi.");
+
+            try
+            {
+                using (ServiceController dnsSc = new ServiceController("Dnscache"))
+                {
+                    ServiceControllerStatus st = dnsSc.Status;
+                    if (st != ServiceControllerStatus.Running)
+                    {
+                        string warnMsg = string.Format("Uyarı: Windows DNS İstemcisi (Dnscache) servisi çalışmıyor ({0}).", st);
+                        ErrorLogger.Warn("NetworkReset", warnMsg);
+                        reportStep(warnMsg);
+                    }
+                    else
+                    {
+                        reportStep("Windows DNS İstemcisi (Dnscache) servisi sağlıklı çalışıyor.");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                ErrorLogger.Warn("NetworkReset", "Dnscache servis durumu okunamadı: " + ex.Message);
+            }
+
+            // 3. Restore legacy HKLM Windows latency tweaks if applied or backed up
+            try
+            {
+                LatencyTweaksStatus tweakStatus = GetWindowsLatencyTweaksStatus();
+                if (fullUninstall || tweakStatus.IsApplied || tweakStatus.HasBackup)
+                {
+                    string tweakMsg;
+                    bool restored = ApplyWindowsLatencyTweaks(false, out tweakMsg);
+                    if (restored)
+                    {
+                        reportStep(!string.IsNullOrEmpty(tweakMsg) ? tweakMsg : "Windows ağ gecikme ayarları varsayılana döndürüldü.");
+                    }
+                    else
+                    {
+                        ErrorLogger.Warn("NetworkReset", "Gecikme ince ayarı geri alınamadı: " + tweakMsg);
+                        reportStep("Gecikme ince ayarı geri alınamadı: " + SanitizePathText(tweakMsg));
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                ErrorLogger.Warn("NetworkReset", "Gecikme ince ayarı geri yükleme hatası: " + ex.Message);
+            }
+
+            // 4. Full uninstall OS leftovers cleanup vs quick connectivity verification
+            if (fullUninstall)
+            {
+                try
+                {
+                    string autoStartErr;
+                    if (SetAutoStart(false, null, out autoStartErr))
+                    {
+                        reportStep("SandDPI_AutoStart zamanlanmış görevi kaldırıldı.");
+                    }
+                    else if (!string.IsNullOrEmpty(autoStartErr))
+                    {
+                        ErrorLogger.Warn("NetworkReset", "SandDPI_AutoStart silinemedi: " + autoStartErr);
+                        reportStep("Otomatik başlatma görevi uyarısı: " + SanitizePathText(autoStartErr));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    ErrorLogger.Warn("NetworkReset", "SandDPI_AutoStart kaldırma hatası: " + ex.Message);
+                }
+
+                if (TryDeleteRegistrySubKeyTree(Registry.CurrentUser, @"Software\SandDPI"))
+                {
+                    reportStep(@"HKCU\Software\SandDPI kayıt defteri anahtarı silindi.");
+                }
+                TryDeleteRegistrySubKeyTree(Registry.LocalMachine, @"Software\SandDPI");
+
+                try
+                {
+                    string commonAppData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+                    if (!string.IsNullOrEmpty(commonAppData))
+                    {
+                        string progDataDir = Path.Combine(commonAppData, "SandDPI");
+                        if (TryDeleteDirectoryForce(progDataDir))
+                        {
+                            reportStep(@"C:\ProgramData\SandDPI temizlendi.");
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    ErrorLogger.Warn("NetworkReset", @"ProgramData\SandDPI silinemedi: " + ex.Message);
+                }
+
+                try
+                {
+                    string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                    if (!string.IsNullOrEmpty(localAppData))
+                    {
+                        string localSandDir = Path.Combine(localAppData, "SandDPI");
+                        if (TryDeleteDirectoryForce(localSandDir))
+                        {
+                            reportStep(@"%LocalAppData%\SandDPI temizlendi.");
+                        }
+                    }
+                }
+                catch
+                {
+                }
+
+                result.Summary = "SandDPI sistem temizliği ve ağ sıfırlama tamamlandı.";
+            }
+            else
+            {
+                bool isOnline;
+                bool isCaptive;
+                string probeDetail;
+                ProbeBasicInternetAndCaptivePortal(2000, null, out isOnline, out isCaptive, out probeDetail);
+                result.InternetReachable = isOnline && !isCaptive;
+                reportStep(probeDetail);
+
+                result.Summary = result.InternetReachable
+                    ? "Ağ durumu sıfırlandı ve internet bağlantısı doğrulandı."
+                    : (isCaptive
+                        ? "Ağ durumu sıfırlandı; Wi-Fi giriş ekranı (Captive Portal) algılandı."
+                        : "Ağ durumu sıfırlandı ancak internet erişimi doğrulanamadı.");
+            }
+
+            return result;
+        }
+
+        private static bool TryDeleteDirectoryForce(string path)
+        {
+            if (string.IsNullOrEmpty(path) || !Directory.Exists(path))
+            {
+                return false;
+            }
+
+            try
+            {
+                FileAttributes rootAttrs = File.GetAttributes(path);
+                if ((rootAttrs & FileAttributes.ReparsePoint) != 0)
+                {
+                    Directory.Delete(path, false);
+                    return true;
+                }
+
+                NormalizeDirectoryAttributesRecursive(path);
+                Directory.Delete(path, true);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogger.Warn("NetworkReset", "Klasör tam silinemedi: " + ex.Message);
+                return false;
+            }
+        }
+
+        private static void NormalizeDirectoryAttributesRecursive(string dirPath)
+        {
+            try
+            {
+                File.SetAttributes(dirPath, FileAttributes.Normal);
+            }
+            catch
+            {
+            }
+
+            string[] files = null;
+            try { files = Directory.GetFiles(dirPath); } catch { }
+            if (files != null)
+            {
+                for (int i = 0; i < files.Length; i++)
+                {
+                    try { File.SetAttributes(files[i], FileAttributes.Normal); } catch { }
+                }
+            }
+
+            string[] subDirs = null;
+            try { subDirs = Directory.GetDirectories(dirPath); } catch { }
+            if (subDirs != null)
+            {
+                for (int i = 0; i < subDirs.Length; i++)
+                {
+                    try
+                    {
+                        if ((File.GetAttributes(subDirs[i]) & FileAttributes.ReparsePoint) == 0)
+                        {
+                            NormalizeDirectoryAttributesRecursive(subDirs[i]);
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+        }
+
+        private static int CleanupStaleProgramDataSubDirs(string categoryName, TimeSpan minAge)
+        {
+            int removed = 0;
+            try
+            {
+                string programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+                if (string.IsNullOrEmpty(programData))
+                {
+                    return 0;
+                }
+                string categoryRoot = Path.Combine(Path.Combine(programData, "SandDPI"), categoryName);
+                if (!Directory.Exists(categoryRoot))
+                {
+                    return 0;
+                }
+                if ((File.GetAttributes(categoryRoot) & FileAttributes.ReparsePoint) != 0)
+                {
+                    return 0;
+                }
+
+                DateTime cutoffUtc = DateTime.UtcNow - minAge;
+                string[] subDirs = Directory.GetDirectories(categoryRoot);
+                for (int i = 0; i < subDirs.Length; i++)
+                {
+                    string sub = subDirs[i];
+                    try
+                    {
+                        if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0)
+                        {
+                            continue;
+                        }
+                        DirectoryInfo di = new DirectoryInfo(sub);
+                        if (minAge <= TimeSpan.Zero || di.LastWriteTimeUtc <= cutoffUtc)
+                        {
+                            if (TryDeleteDirectoryForce(sub))
+                            {
+                                removed++;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                ErrorLogger.Warn("StartupCleanup", categoryName + " temizliği başarısız: " + ex.Message);
+            }
+            return removed;
+        }
+
+        private static int CleanupOldUpdateBackupFiles()
+        {
+            int removed = 0;
+            try
+            {
+                string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+                if (string.IsNullOrEmpty(baseDir) || !Directory.Exists(baseDir))
+                {
+                    return 0;
+                }
+
+                string[] oldFiles = Directory.GetFiles(baseDir, "*.old");
+                for (int i = 0; i < oldFiles.Length; i++)
+                {
+                    string f = oldFiles[i];
+                    string name = Path.GetFileName(f) ?? string.Empty;
+                    if (!name.StartsWith("SandDPI", StringComparison.OrdinalIgnoreCase) &&
+                        !name.StartsWith("WinDivert", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        File.SetAttributes(f, FileAttributes.Normal);
+                        File.Delete(f);
+                        removed++;
+                    }
+                    catch (Exception ex)
+                    {
+                        ErrorLogger.Warn("StartupCleanup", ".old yedek dosyası silinemedi: " + ex.Message);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                ErrorLogger.Warn("StartupCleanup", ".old temizliği hatası: " + ex.Message);
+            }
+            return removed;
+        }
+
         public static string RunStartupHealthCleanup()
         {
             bool cleanedGoodbyeDpi = false;
             bool backupCleaned = false;
+            int staleTempCleaned = 0;
 
             try
             {
@@ -1932,8 +3400,9 @@ namespace SandDPI
                                 cleanedGoodbyeDpi = true;
                             }
                         }
-                        catch
+                        catch (Exception ex)
                         {
+                            ErrorLogger.Warn("StartupCleanup", "goodbyedpi.exe durdurulamadı: " + ex.Message);
                         }
                         finally
                         {
@@ -1942,53 +3411,32 @@ namespace SandDPI
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                ErrorLogger.Warn("StartupCleanup", "GoodbyeDPI süreç taraması hatası: " + ex.Message);
             }
 
             try
             {
-                ServiceController[] services = ServiceController.GetServices();
-                if (services != null)
+                using (ServiceController sc = new ServiceController("GoodbyeDPI"))
                 {
-                    for (int i = 0; i < services.Length; i++)
+                    ServiceControllerStatus status = sc.Status;
+                    if (status == ServiceControllerStatus.Running ||
+                        status == ServiceControllerStatus.StartPending ||
+                        status == ServiceControllerStatus.Paused)
                     {
-                        ServiceController sc = services[i];
-                        if (sc == null)
+                        if (sc.CanStop)
                         {
-                            continue;
-                        }
-
-                        try
-                        {
-                            if (string.Equals(sc.ServiceName, "GoodbyeDPI", StringComparison.OrdinalIgnoreCase))
-                            {
-                                ServiceControllerStatus status = sc.Status;
-                                if (status == ServiceControllerStatus.Running ||
-                                    status == ServiceControllerStatus.StartPending ||
-                                    status == ServiceControllerStatus.Paused)
-                                {
-                                    if (sc.CanStop)
-                                    {
-                                        sc.Stop();
-                                        sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromMilliseconds(2500));
-                                        cleanedGoodbyeDpi = true;
-                                    }
-                                }
-                            }
-                        }
-                        catch
-                        {
-                        }
-                        finally
-                        {
-                            try { sc.Dispose(); } catch { }
+                            sc.Stop();
+                            sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromMilliseconds(2500));
+                            cleanedGoodbyeDpi = true;
                         }
                     }
                 }
             }
             catch
             {
+                // Service not installed or inaccessible
             }
 
             bool hklmHasValidBackup = false;
@@ -2045,22 +3493,33 @@ namespace SandDPI
                 }
             }
 
-            if (cleanedGoodbyeDpi && backupCleaned)
-            {
-                return "Başlangıç kontrolü: çakışan GoodbyeDPI ve bozuk gecikme yedeği temizlendi.";
-            }
+            // Clean stale probe directories, UpdateStaging leftovers (>2 min old), and .old updater backup files
+            staleTempCleaned += CleanupStaleProgramDataSubDirs("probe", TimeSpan.Zero);
+            staleTempCleaned += CleanupStaleProgramDataSubDirs("UpdateStaging", TimeSpan.FromMinutes(2));
+            staleTempCleaned += CleanupOldUpdateBackupFiles();
+
+            List<string> notes = new List<string>(3);
             if (cleanedGoodbyeDpi)
             {
-                return "Başlangıç kontrolü: çakışan GoodbyeDPI temizlendi.";
+                notes.Add("çakışan GoodbyeDPI");
             }
             if (backupCleaned)
             {
-                return "Başlangıç kontrolü: bozuk gecikme yedeği temizlendi.";
+                notes.Add("bozuk gecikme yedeği");
+            }
+            if (staleTempCleaned > 0)
+            {
+                notes.Add(staleTempCleaned.ToString() + " geçici/yedek dosya");
+            }
+
+            if (notes.Count > 0)
+            {
+                return "Başlangıç kontrolü: " + string.Join(", ", notes.ToArray()) + " temizlendi.";
             }
             return "Başlangıç sağlık kontrolü temiz (çakışan süreç yok).";
         }
 
-        private static IPAddress ResolveIpv4Address(string hostOrIp, int timeoutMs = 1500)
+        private static IPAddress ResolveIpv4Address(string hostOrIp, int timeoutMs = 2500)
         {
             IPAddress parsed;
             if (IPAddress.TryParse(hostOrIp, out parsed))
@@ -2068,7 +3527,32 @@ namespace SandDPI
                 return parsed.AddressFamily == AddressFamily.InterNetwork ? parsed : null;
             }
 
-            return ResolveFreshIpv4WithTimeout(hostOrIp, timeoutMs);
+            IPAddress osResolved = ResolveFreshIpv4WithTimeout(hostOrIp, timeoutMs);
+            if (osResolved != null)
+            {
+                return osResolved;
+            }
+
+            // Fallback to direct IPv4 UDP DNS when OS resolver stalls on blocked IPv6 DNS servers
+            string[] fallbackDns = new string[] { "1.1.1.1", "8.8.8.8" };
+            for (int i = 0; i < fallbackDns.Length; i++)
+            {
+                string ipStr;
+                int ms;
+                string err;
+                IPAddress resolved;
+                if (QueryDnsARecord(IPAddress.Parse(fallbackDns[i]), 53, hostOrIp, 1000, out ipStr, out ms, out err) &&
+                    !string.IsNullOrEmpty(ipStr) &&
+                    !IsBogonOrPrivateIpv4(ipStr) &&
+                    !IsKnownIspSinkholeIpv4(ipStr) &&
+                    IPAddress.TryParse(ipStr, out resolved) &&
+                    resolved.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    return resolved;
+                }
+            }
+
+            return null;
         }
 
         public static string GetWindowsDefenderGuideText()
@@ -2188,8 +3672,9 @@ namespace SandDPI
                         : "Varsayılan Windows ağ ayarları etkin.";
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                ErrorLogger.Warn("LatencyTweaks", "Kayıt defteri durumu okunamadı: " + ex.Message);
                 status.Details = "Kayıt defteri durumu okunamadı.";
             }
 
@@ -2220,6 +3705,7 @@ namespace SandDPI
             }
             catch (Exception ex)
             {
+                ErrorLogger.Error("LatencyTweaks", "Ağ ince ayarı uygulanamadı", ex);
                 message = "Ağ ince ayarı uygulanamadı: " + SanitizePathText(ex.Message);
                 return false;
             }
@@ -2227,26 +3713,16 @@ namespace SandDPI
 
         public static bool FlushDnsCacheFast()
         {
-            int prevTimeout = ServicePointManager.DnsRefreshTimeout;
+            ClearLivePingCache();
             try
             {
-                ServicePointManager.DnsRefreshTimeout = 0;
                 uint result = DnsFlushResolverCacheNative();
                 return result != 0;
             }
-            catch
+            catch (Exception ex)
             {
+                ErrorLogger.Warn("DnsFlush", "DnsFlushResolverCache başarısız: " + ex.Message);
                 return false;
-            }
-            finally
-            {
-                try
-                {
-                    ServicePointManager.DnsRefreshTimeout = prevTimeout;
-                }
-                catch
-                {
-                }
             }
         }
 
@@ -2309,11 +3785,7 @@ namespace SandDPI
                     domains.Count,
                     useDohProxy ? "Şifreli DoH" : targetDns));
 
-                int workerCount = useDohProxy ? 6 : domains.Count;
-                if (workerCount > domains.Count)
-                {
-                    workerCount = domains.Count;
-                }
+                int workerCount = Math.Min(6, domains.Count);
 
                 int nextIdx = -1;
                 Task[] tasks = new Task[workerCount];
@@ -2496,8 +3968,9 @@ namespace SandDPI
                     string xmlArgs = string.Format("/Create /TN \"{0}\" /XML \"{1}\" /F", AutoStartTaskName, tempXmlPath);
                     exitCode = RunProcessCapture(schtasksExe, xmlArgs, 6000, out stdout, out stderr);
                 }
-                catch
+                catch (Exception ex)
                 {
+                    ErrorLogger.Warn("AutoStart", "XML ile zamanlanmış görev oluşturulamadı (CLI yedeğine geçiliyor): " + ex.Message);
                     exitCode = -1;
                 }
                 finally
@@ -2652,31 +4125,35 @@ namespace SandDPI
                     Stopwatch sw = Stopwatch.StartNew();
                     udp.Send(queryPacket, queryPacket.Length, targetEp);
 
+                    byte[] resp = null;
                     IPEndPoint remoteEp = new IPEndPoint(IPAddress.Any, 0);
-                    byte[] resp = udp.Receive(ref remoteEp);
+                    while (true)
+                    {
+                        int remaining = timeoutMs - (int)sw.ElapsedMilliseconds;
+                        if (remaining <= 0)
+                        {
+                            error = "Zaman aşımı";
+                            return false;
+                        }
+                        udp.Client.ReceiveTimeout = remaining;
+                        byte[] candidate = udp.Receive(ref remoteEp);
+                        if (remoteEp == null ||
+                            remoteEp.Address == null ||
+                            !remoteEp.Address.Equals(dnsServer) ||
+                            remoteEp.Port != dnsPort)
+                        {
+                            // Discard stray/spoofed packet and continue waiting within timeout budget
+                            continue;
+                        }
+                        if (candidate == null || candidate.Length < 12 || candidate[0] != tx0 || candidate[1] != tx1)
+                        {
+                            continue;
+                        }
+                        resp = candidate;
+                        break;
+                    }
                     sw.Stop();
                     latencyMs = (int)sw.ElapsedMilliseconds;
-
-                    if (remoteEp == null ||
-                        remoteEp.Address == null ||
-                        !remoteEp.Address.Equals(dnsServer) ||
-                        remoteEp.Port != dnsPort)
-                    {
-                        error = "Beklenmeyen DNS yanıt kaynağı";
-                        return false;
-                    }
-
-                    if (resp == null || resp.Length < 12)
-                    {
-                        error = "Kısa DNS yanıtı";
-                        return false;
-                    }
-
-                    if (resp[0] != tx0 || resp[1] != tx1)
-                    {
-                        error = "Geçersiz DNS işlem kimliği";
-                        return false;
-                    }
 
                     if ((resp[2] & 0x80) == 0)
                     {
@@ -3097,8 +4574,9 @@ namespace SandDPI
 
             HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             List<string> conflicts = new List<string>();
-            bool hasKaspersky = false;
+            bool hasAntivirusConflict = false;
 
+            // 1. Check running processes
             try
             {
                 Process[] procs = Process.GetProcesses();
@@ -3115,34 +4593,59 @@ namespace SandDPI
 
                         if (string.Equals(pname, "goodbyedpi", StringComparison.OrdinalIgnoreCase))
                         {
-                            if (seen.Add("GoodbyeDPI"))
-                            {
-                                conflicts.Add("GoodbyeDPI (goodbyedpi.exe)");
-                            }
+                            if (seen.Add("GoodbyeDPI")) conflicts.Add("GoodbyeDPI (goodbyedpi.exe)");
                         }
                         else if (string.Equals(pname, "winws", StringComparison.OrdinalIgnoreCase))
                         {
-                            if (seen.Add("winws"))
-                            {
-                                conflicts.Add("Zapret (winws.exe)");
-                            }
+                            if (seen.Add("winws")) conflicts.Add("Zapret (winws.exe)");
+                        }
+                        else if (string.Equals(pname, "ciadpi", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (seen.Add("ByeDPI")) conflicts.Add("ByeDPI (ciadpi.exe)");
                         }
                         else if (string.Equals(pname, "warp-svc", StringComparison.OrdinalIgnoreCase) ||
                                  string.Equals(pname, "Cloudflare WARP", StringComparison.OrdinalIgnoreCase))
                         {
-                            if (seen.Add("Cloudflare WARP"))
-                            {
-                                conflicts.Add("Cloudflare WARP (warp-svc)");
-                            }
+                            if (seen.Add("Cloudflare WARP")) conflicts.Add("Cloudflare WARP (warp-svc)");
                         }
                         else if (string.Equals(pname, "avp", StringComparison.OrdinalIgnoreCase) ||
                                  string.Equals(pname, "avpui", StringComparison.OrdinalIgnoreCase))
                         {
-                            hasKaspersky = true;
-                            if (seen.Add("Kaspersky"))
-                            {
-                                conflicts.Add("Kaspersky (avp)");
-                            }
+                            hasAntivirusConflict = true;
+                            if (seen.Add("Kaspersky")) conflicts.Add("Kaspersky (avp)");
+                        }
+                        else if (string.Equals(pname, "ekrn", StringComparison.OrdinalIgnoreCase))
+                        {
+                            hasAntivirusConflict = true;
+                            if (seen.Add("ESET")) conflicts.Add("ESET (ekrn)");
+                        }
+                        else if (string.Equals(pname, "AvastSvc", StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(pname, "AVGSvc", StringComparison.OrdinalIgnoreCase))
+                        {
+                            hasAntivirusConflict = true;
+                            if (seen.Add("Avast/AVG")) conflicts.Add("Avast/AVG (" + pname + ")");
+                        }
+                        else if (string.Equals(pname, "vsserv", StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(pname, "bdservicehost", StringComparison.OrdinalIgnoreCase))
+                        {
+                            hasAntivirusConflict = true;
+                            if (seen.Add("Bitdefender")) conflicts.Add("Bitdefender (" + pname + ")");
+                        }
+                        else if (string.Equals(pname, "MBAMService", StringComparison.OrdinalIgnoreCase))
+                        {
+                            hasAntivirusConflict = true;
+                            if (seen.Add("Malwarebytes")) conflicts.Add("Malwarebytes (MBAMService)");
+                        }
+                        else if (string.Equals(pname, "AdguardSvc", StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(pname, "Adguard", StringComparison.OrdinalIgnoreCase))
+                        {
+                            hasAntivirusConflict = true;
+                            if (seen.Add("AdGuard")) conflicts.Add("AdGuard (" + pname + ")");
+                        }
+                        else if (string.Equals(pname, "ExitLag", StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(pname, "ExitLagService", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (seen.Add("ExitLag")) conflicts.Add("ExitLag (" + pname + ")");
                         }
                     }
                     catch
@@ -3154,10 +4657,12 @@ namespace SandDPI
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                ErrorLogger.Warn("Diagnostics", "Çakışan süreç taraması hatası: " + ex.Message);
             }
 
+            // 2. Check user-mode Windows services
             try
             {
                 ServiceController[] services = ServiceController.GetServices();
@@ -3166,6 +4671,93 @@ namespace SandDPI
                     ServiceController sc = services[i];
                     try
                     {
+                        string sname = sc.ServiceName == null ? string.Empty : sc.ServiceName;
+                        string dname = sc.DisplayName == null ? string.Empty : sc.DisplayName;
+
+                        string conflictKey = null;
+                        string conflictLabel = null;
+                        bool isAv = false;
+
+                        if (string.Equals(sname, "GoodbyeDPI", StringComparison.OrdinalIgnoreCase))
+                        {
+                            conflictKey = "GoodbyeDPI";
+                            conflictLabel = "GoodbyeDPI Servisi";
+                        }
+                        else if (string.Equals(sname, "CloudflareWARP", StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(sname, "warp-svc", StringComparison.OrdinalIgnoreCase) ||
+                                 dname.IndexOf("Cloudflare WARP", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            conflictKey = "Cloudflare WARP";
+                            conflictLabel = "Cloudflare WARP Servisi";
+                        }
+                        else if (sname.StartsWith("AVP", StringComparison.OrdinalIgnoreCase) ||
+                                 dname.IndexOf("Kaspersky", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            conflictKey = "Kaspersky";
+                            conflictLabel = "Kaspersky Servisi";
+                            isAv = true;
+                        }
+                        else if (string.Equals(sname, "ekrn", StringComparison.OrdinalIgnoreCase) ||
+                                 dname.IndexOf("ESET", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            conflictKey = "ESET";
+                            conflictLabel = "ESET Servisi (ekrn)";
+                            isAv = true;
+                        }
+                        else if (string.Equals(sname, "AvastSvc", StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(sname, "AVGSvc", StringComparison.OrdinalIgnoreCase) ||
+                                 dname.IndexOf("Avast", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 dname.IndexOf("AVG Antivirus", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            conflictKey = "Avast/AVG";
+                            conflictLabel = "Avast/AVG Servisi";
+                            isAv = true;
+                        }
+                        else if (string.Equals(sname, "vsserv", StringComparison.OrdinalIgnoreCase) ||
+                                 dname.IndexOf("Bitdefender", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            conflictKey = "Bitdefender";
+                            conflictLabel = "Bitdefender Servisi (vsserv)";
+                            isAv = true;
+                        }
+                        else if (string.Equals(sname, "MBAMService", StringComparison.OrdinalIgnoreCase) ||
+                                 dname.IndexOf("Malwarebytes", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            conflictKey = "Malwarebytes";
+                            conflictLabel = "Malwarebytes Servisi";
+                            isAv = true;
+                        }
+                        else if (string.Equals(sname, "AdguardSvc", StringComparison.OrdinalIgnoreCase) ||
+                                 dname.IndexOf("AdGuard", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            conflictKey = "AdGuard";
+                            conflictLabel = "AdGuard Servisi";
+                            isAv = true;
+                        }
+                        else if (string.Equals(sname, "ExitLagService", StringComparison.OrdinalIgnoreCase) ||
+                                 dname.IndexOf("ExitLag", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            conflictKey = "ExitLag";
+                            conflictLabel = "ExitLag Servisi";
+                        }
+                        else if (sname.IndexOf("winws", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 sname.IndexOf("zapret", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            conflictKey = "winws";
+                            conflictLabel = "Zapret (winws) Servisi";
+                        }
+                        else if (sname.IndexOf("ciadpi", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 sname.IndexOf("byedpi", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            conflictKey = "ByeDPI";
+                            conflictLabel = "ByeDPI (ciadpi) Servisi";
+                        }
+
+                        if (conflictKey == null)
+                        {
+                            continue;
+                        }
+
                         ServiceControllerStatus st = sc.Status;
                         bool active = st == ServiceControllerStatus.Running ||
                                       st == ServiceControllerStatus.StartPending ||
@@ -3175,41 +4767,13 @@ namespace SandDPI
                             continue;
                         }
 
-                        string sname = sc.ServiceName == null ? string.Empty : sc.ServiceName;
-                        string dname = sc.DisplayName == null ? string.Empty : sc.DisplayName;
-
-                        if (string.Equals(sname, "GoodbyeDPI", StringComparison.OrdinalIgnoreCase))
+                        if (isAv)
                         {
-                            if (seen.Add("GoodbyeDPI"))
-                            {
-                                conflicts.Add("GoodbyeDPI Servisi");
-                            }
+                            hasAntivirusConflict = true;
                         }
-                        else if (string.Equals(sname, "CloudflareWARP", StringComparison.OrdinalIgnoreCase) ||
-                                 string.Equals(sname, "warp-svc", StringComparison.OrdinalIgnoreCase) ||
-                                 dname.IndexOf("Cloudflare WARP", StringComparison.OrdinalIgnoreCase) >= 0)
+                        if (seen.Add(conflictKey))
                         {
-                            if (seen.Add("Cloudflare WARP"))
-                            {
-                                conflicts.Add("Cloudflare WARP Servisi");
-                            }
-                        }
-                        else if (sname.StartsWith("AVP", StringComparison.OrdinalIgnoreCase) ||
-                                 dname.IndexOf("Kaspersky", StringComparison.OrdinalIgnoreCase) >= 0)
-                        {
-                            hasKaspersky = true;
-                            if (seen.Add("Kaspersky"))
-                            {
-                                conflicts.Add("Kaspersky Servisi");
-                            }
-                        }
-                        else if (sname.IndexOf("winws", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                 sname.IndexOf("zapret", StringComparison.OrdinalIgnoreCase) >= 0)
-                        {
-                            if (seen.Add("winws"))
-                            {
-                                conflicts.Add("Zapret (winws) Servisi");
-                            }
+                            conflicts.Add(conflictLabel);
                         }
                     }
                     catch
@@ -3221,1702 +4785,104 @@ namespace SandDPI
                     }
                 }
             }
-            catch
-            {
-            }
-
-            if (conflicts.Count == 0)
-            {
-                row.Passed = true;
-                row.Details = L.T("nt.diag.conflicts.ok_details", "Çakışan DPI aracı (GoodbyeDPI/winws), WARP veya Kaspersky engeli algılanmadı.");
-                row.Recommendation = L.T("nt.diag.conflicts.ok_rec", "Ek işlem gerekmiyor.");
-            }
-            else
-            {
-                row.Passed = false;
-                row.Details = L.FWithFallback("nt.diag.conflicts.found_fmt", "Algılanan çakışmalar: {0}", string.Join(", ", conflicts.ToArray()));
-                row.Recommendation = hasKaspersky
-                    ? L.T("nt.diag.conflicts.kaspersky_rec", "Kaspersky kullanıyorsanız WinDivert64.sys dosyasını güvenilir/istisna listesine ekleyin; diğer DPI veya WARP servislerini kapatın.")
-                    : L.T("nt.diag.conflicts.other_rec", "Çakışan DPI araçlarını (GoodbyeDPI/winws) veya Cloudflare WARP servisini durdurup motoru yeniden başlatın.");
-            }
-
-            return row;
-        }
-
-        private static DiagnosticCheckRow CheckLiveHttpsTargets()
-        {
-            DiagnosticCheckRow row = new DiagnosticCheckRow();
-            row.CheckName = L.T("nt.diag.https.name", "Canlı HTTPS / TLS Erişimi");
-
-            int passedCount;
-            int totalCount;
-            int avgMs;
-            string details;
-            ProbeLiveHttpsTargets(4000, true, out passedCount, out totalCount, out avgMs, out details);
-
-            bool allPassed = passedCount == totalCount;
-            row.Passed = allPassed;
-            row.Details = details;
-            row.Recommendation = allPassed
-                ? L.T("nt.diag.https.ok_rec", "Roblox, CDN ve Discord hedeflerine TLS bağlantısı sağlıklı.")
-                : L.T("nt.diag.https.fail_rec", "Erişim engeli veya zaman aşımı var. DPI motorunu başlatın ve Cloudflare veya Port 5353 (AdGuard/OpenDNS) DNS seçin.");
-            return row;
-        }
-
-        private static void ProbeLiveHttpsTargets(
-            int timeoutMs,
-            bool forceFreshConnections,
-            out int passedCount,
-            out int totalCount,
-            out int avgElapsedMs,
-            out string detailsSummary)
-        {
-            string[] hosts = new string[]
-            {
-                "www.roblox.com",
-                "apis.roblox.com",
-                "tr.rbxcdn.com",
-                "discord.com"
-            };
-
-            totalCount = hosts.Length;
-            bool[] passedFlags = new bool[hosts.Length];
-            int[] elapsedArr = new int[hosts.Length];
-            string[] summaries = new string[hosts.Length];
-            Task[] tasks = new Task[hosts.Length];
-
-            for (int i = 0; i < hosts.Length; i++)
-            {
-                int slot = i;
-                string host = hosts[slot];
-                tasks[slot] = Task.Factory.StartNew(delegate
-                {
-                    int statusCode;
-                    int elapsedMs;
-                    string err;
-                    bool reachable = ProbeDirectTlsHttpsTarget(host, timeoutMs, out statusCode, out elapsedMs, out err);
-
-                    passedFlags[slot] = reachable;
-                    elapsedArr[slot] = elapsedMs;
-                    if (reachable)
-                    {
-                        summaries[slot] = string.Format("{0}: OK (HTTP {1}, {2} ms)", host, statusCode, elapsedMs);
-                    }
-                    else
-                    {
-                        summaries[slot] = string.Format("{0}: BAŞARISIZ ({1})", host, string.IsNullOrEmpty(err) ? "Erişim yok" : err);
-                    }
-                });
-            }
-
-            Task.WaitAll(tasks);
-
-            int passed = 0;
-            long sumElapsed = 0;
-            for (int i = 0; i < passedFlags.Length; i++)
-            {
-                if (passedFlags[i])
-                {
-                    passed++;
-                    sumElapsed += elapsedArr[i];
-                }
-            }
-
-            passedCount = passed;
-            avgElapsedMs = passed > 0 ? (int)Math.Round((double)sumElapsed / passed, MidpointRounding.AwayFromZero) : 0;
-            detailsSummary = string.Join(" | ", summaries);
-        }
-
-        private static bool ProbeDirectTlsHttpsTarget(
-            string host,
-            int timeoutMs,
-            out int statusCode,
-            out int elapsedMs,
-            out string errorMessage)
-        {
-            statusCode = 0;
-            elapsedMs = 0;
-            errorMessage = null;
-
-            Stopwatch sw = Stopwatch.StartNew();
-            try
-            {
-                // 1) Fresh IPv4 DNS resolution through active WinDivert/OS resolver (no HttpWebRequest/ServicePoint stale cache)
-                int dnsTimeout = Math.Min(1600, Math.Max(800, timeoutMs / 2));
-                IPAddress targetIp = ResolveFreshIpv4WithTimeout(host, dnsTimeout);
-                if (targetIp == null)
-                {
-                    sw.Stop();
-                    elapsedMs = (int)sw.ElapsedMilliseconds;
-                    errorMessage = L.T("nt.status.dns_unresolved", "DNS çözümlenemedi");
-                    return false;
-                }
-
-                string ipText = targetIp.ToString();
-                if (IsBogonOrPrivateIpv4(ipText) || IsKnownIspSinkholeIpv4(ipText))
-                {
-                    sw.Stop();
-                    elapsedMs = (int)sw.ElapsedMilliseconds;
-                    errorMessage = "DNS Zehirli (" + ipText + ")";
-                    return false;
-                }
-
-                int remainingMs = timeoutMs - (int)sw.ElapsedMilliseconds;
-                if (remainingMs < 700)
-                {
-                    remainingMs = 700;
-                }
-
-                using (TcpClient tcp = new TcpClient(AddressFamily.InterNetwork))
-                {
-                    tcp.NoDelay = true;
-                    int connTimedOut = 0;
-                    int connEnded = 0;
-                    WaitHandle connWaitHandle = null;
-                    try
-                    {
-                        IAsyncResult connAr = tcp.BeginConnect(
-                            targetIp,
-                            443,
-                            delegate(IAsyncResult asyncRes)
-                            {
-                                if (Interlocked.CompareExchange(ref connTimedOut, 0, 0) != 0 &&
-                                    Interlocked.Exchange(ref connEnded, 1) == 0)
-                                {
-                                    try { tcp.EndConnect(asyncRes); } catch { }
-                                }
-                            },
-                            null);
-                        connWaitHandle = connAr.AsyncWaitHandle;
-                        if (!connWaitHandle.WaitOne(remainingMs))
-                        {
-                            Interlocked.Exchange(ref connTimedOut, 1);
-                            try { tcp.Close(); } catch { }
-                            if (connAr.IsCompleted && Interlocked.Exchange(ref connEnded, 1) == 0)
-                            {
-                                try { tcp.EndConnect(connAr); } catch { }
-                            }
-                            sw.Stop();
-                            elapsedMs = (int)sw.ElapsedMilliseconds;
-                            errorMessage = L.T("nt.status.tcp_timeout", "TCP Zaman aşımı");
-                            return false;
-                        }
-                        if (Interlocked.Exchange(ref connEnded, 1) == 0)
-                        {
-                            tcp.EndConnect(connAr);
-                        }
-                    }
-                    finally
-                    {
-                        if (connWaitHandle != null)
-                        {
-                            try { connWaitHandle.Close(); } catch { }
-                        }
-                    }
-
-                    int tlsTimeout = Math.Max(800, timeoutMs - (int)sw.ElapsedMilliseconds);
-                    using (SslStream ssl = new SslStream(tcp.GetStream(), false))
-                    {
-                        ssl.ReadTimeout = tlsTimeout;
-                        ssl.WriteTimeout = tlsTimeout;
-                        ssl.AuthenticateAsClient(host, null, SslProtocols.Tls12, false);
-
-                        byte[] reqBytes = Encoding.ASCII.GetBytes(
-                            "HEAD / HTTP/1.1\r\n" +
-                            "Host: " + host + "\r\n" +
-                            "User-Agent: " + BrandName + "/" + CurrentVersion + "\r\n" +
-                            "Connection: close\r\n\r\n");
-                        ssl.Write(reqBytes, 0, reqBytes.Length);
-                        ssl.Flush();
-
-                        byte[] respBuf = new byte[512];
-                        int bytesRead = ssl.Read(respBuf, 0, respBuf.Length);
-                        sw.Stop();
-                        elapsedMs = (int)sw.ElapsedMilliseconds;
-
-                        if (bytesRead <= 0)
-                        {
-                            errorMessage = L.T("nt.status.conn_reset_dpi", "Bağlantı sıfırlandı (DPI/Engel)");
-                            return false;
-                        }
-
-                        string headerText = Encoding.ASCII.GetString(respBuf, 0, bytesRead);
-                        int lineEnd = headerText.IndexOf('\n');
-                        string statusLine = lineEnd > 0 ? headerText.Substring(0, lineEnd).Trim() : headerText.Trim();
-                        string[] parts = statusLine.Split(' ');
-                        if (parts.Length >= 2 && parts[0].StartsWith("HTTP/", StringComparison.OrdinalIgnoreCase))
-                        {
-                            int parsedCode;
-                            if (int.TryParse(parts[1], out parsedCode))
-                            {
-                                statusCode = parsedCode;
-                            }
-                        }
-
-                        if (statusCode == 451)
-                        {
-                            errorMessage = "HTTP 451 (Engelli)";
-                            return false;
-                        }
-
-                        if (statusCode >= 300 && statusCode < 400 &&
-                            headerText.IndexOf("location: http://", StringComparison.OrdinalIgnoreCase) >= 0)
-                        {
-                            errorMessage = L.T("nt.status.isp_redirect", "ISS Yönlendirme Engeli");
-                            return false;
-                        }
-
-                        if (statusCode >= 200 && statusCode < 500)
-                        {
-                            return true;
-                        }
-
-                        errorMessage = statusCode > 0 ? ("HTTP " + statusCode) : "Geçersiz HTTP yanıtı";
-                        return false;
-                    }
-                }
-            }
-            catch (AuthenticationException)
-            {
-                sw.Stop();
-                elapsedMs = (int)sw.ElapsedMilliseconds;
-                errorMessage = L.T("nt.status.tls_cert_err", "TLS/SSL sertifika hatası");
-                return false;
-            }
-            catch (IOException)
-            {
-                sw.Stop();
-                elapsedMs = (int)sw.ElapsedMilliseconds;
-                errorMessage = L.T("nt.status.conn_reset_dpi", "Bağlantı sıfırlandı (DPI/Engel)");
-                return false;
-            }
-            catch (SocketException sex)
-            {
-                sw.Stop();
-                elapsedMs = (int)sw.ElapsedMilliseconds;
-                errorMessage = sex.SocketErrorCode == SocketError.TimedOut
-                    ? L.T("nt.status.timeout", "Zaman aşımı")
-                    : "Bağlantı reddedildi/sıfırlandı";
-                return false;
-            }
             catch (Exception ex)
             {
-                sw.Stop();
-                elapsedMs = (int)sw.ElapsedMilliseconds;
-                errorMessage = SanitizePathText(ex.Message);
-                return false;
-            }
-        }
-
-        private static IPAddress[] ResolveHostAddressesWithTimeout(string host, int timeoutMs)
-        {
-            if (string.IsNullOrEmpty(host))
-            {
-                return null;
+                ErrorLogger.Warn("Diagnostics", "Çakışan servis taraması hatası: " + ex.Message);
             }
 
-            int timedOutFlag = 0;
-            int endCalled = 0;
-            WaitHandle waitHandle = null;
+            // 3. Check kernel-mode drivers via ServiceController.GetDevices() (detects stuck WinDivert / WinDivert14 drivers)
             try
             {
-                IAsyncResult ar = Dns.BeginGetHostAddresses(
-                    host,
-                    delegate(IAsyncResult asyncRes)
-                    {
-                        if (Interlocked.CompareExchange(ref timedOutFlag, 0, 0) != 0 &&
-                            Interlocked.Exchange(ref endCalled, 1) == 0)
-                        {
-                            try { Dns.EndGetHostAddresses(asyncRes); } catch { }
-                        }
-                    },
-                    null);
-
-                waitHandle = ar.AsyncWaitHandle;
-                if (!waitHandle.WaitOne(timeoutMs))
+                ServiceController[] devices = ServiceController.GetDevices();
+                for (int i = 0; i < devices.Length; i++)
                 {
-                    Interlocked.Exchange(ref timedOutFlag, 1);
-                    if (ar.IsCompleted && Interlocked.Exchange(ref endCalled, 1) == 0)
-                    {
-                        try { Dns.EndGetHostAddresses(ar); } catch { }
-                    }
-                    return null;
-                }
-
-                if (Interlocked.Exchange(ref endCalled, 1) == 0)
-                {
-                    return Dns.EndGetHostAddresses(ar);
-                }
-            }
-            catch
-            {
-            }
-            finally
-            {
-                if (waitHandle != null)
-                {
-                    try { waitHandle.Close(); } catch { }
-                }
-            }
-            return null;
-        }
-
-        private static IPAddress ResolveFreshIpv4WithTimeout(string host, int timeoutMs)
-        {
-            IPAddress[] addrs = ResolveHostAddressesWithTimeout(host, timeoutMs);
-            if (addrs != null)
-            {
-                for (int i = 0; i < addrs.Length; i++)
-                {
-                    if (addrs[i] != null && addrs[i].AddressFamily == AddressFamily.InterNetwork)
-                    {
-                        return addrs[i];
-                    }
-                }
-            }
-            return null;
-        }
-
-        internal static bool IsKnownIspSinkholeIpv4(string ipStr)
-        {
-            if (string.IsNullOrEmpty(ipStr))
-            {
-                return false;
-            }
-            // Known Turkish ISP BTK DNS sinkhole IPs
-            return string.Equals(ipStr, "195.175.254.2", StringComparison.Ordinal) ||
-                   string.Equals(ipStr, "195.175.254.3", StringComparison.Ordinal);
-        }
-
-        private static string ResolveCleanLightTierDns(string userDnsSpec, Action<string> logger)
-        {
-            IPAddress addr;
-            int port;
-            if (ParseDnsEndpoint(userDnsSpec, out addr, out port))
-            {
-                string ip;
-                int ms;
-                string err;
-                if (QueryDnsARecord(addr, port, "discord.com", 700, out ip, out ms, out err) &&
-                    !IsBogonOrPrivateIpv4(ip) &&
-                    !IsKnownIspSinkholeIpv4(ip))
-                {
-                    return userDnsSpec;
-                }
-            }
-
-            string[] fallbacks = new string[] { "94.140.14.140:5353", "208.67.222.222:5353" };
-            for (int i = 0; i < fallbacks.Length; i++)
-            {
-                IPAddress fbAddr;
-                int fbPort;
-                if (ParseDnsEndpoint(fallbacks[i], out fbAddr, out fbPort))
-                {
-                    string ip;
-                    int ms;
-                    string err;
-                    if (QueryDnsARecord(fbAddr, fbPort, "discord.com", 800, out ip, out ms, out err) &&
-                        !IsBogonOrPrivateIpv4(ip) &&
-                        !IsKnownIspSinkholeIpv4(ip))
-                    {
-                        SafeLog(logger, string.Format(
-                            "[Sihirbaz] Seçili DNS ({0}) engelli/yavaş -> Hafif kademeler için temiz Port 5353 DNS ({1}) kullanılacak.",
-                            userDnsSpec,
-                            fallbacks[i]));
-                        return fallbacks[i];
-                    }
-                }
-            }
-
-            return userDnsSpec;
-        }
-
-        private static DiagnosticCheckRow CheckDoHReachability()
-        {
-            DiagnosticCheckRow row = new DiagnosticCheckRow();
-            row.CheckName = L.T("nt.diag.doh.name", "Şifreli DoH (1.1.1.1) Erişimi");
-
-            int statusCode;
-            string body;
-            int elapsedMs;
-            string err;
-            bool ok = TryHttpRequest(
-                DohCheckUrl,
-                "GET",
-                "application/dns-json",
-                4000,
-                true,
-                out statusCode,
-                out body,
-                out elapsedMs,
-                out err);
-
-            if (ok && statusCode == 200 && !string.IsNullOrEmpty(body))
-            {
-                Match statusMatch = Regex.Match(body, "\"Status\"\\s*:\\s*(\\d+)", RegexOptions.IgnoreCase);
-                Match ipMatch = Regex.Match(body, "\"data\"\\s*:\\s*\"(\\d{1,3}(?:\\.\\d{1,3}){3})\"", RegexOptions.IgnoreCase);
-
-                if (statusMatch.Success && statusMatch.Groups[1].Value == "0")
-                {
-                    row.Passed = true;
-                    string resolvedInfo = ipMatch.Success ? ipMatch.Groups[1].Value : "Yanıt alındı";
-                    row.Details = L.FWithFallback("nt.diag.doh.ok_details_fmt", "1.1.1.1 DoH aktif ({0} ms) — tr.rbxcdn.com -> {1}", elapsedMs, resolvedInfo);
-                    row.Recommendation = L.T("nt.diag.doh.ok_rec", "Şifreli DoH sorguları sorunsuz çalışıyor.");
-                    return row;
-                }
-
-                row.Passed = false;
-                row.Details = L.FWithFallback("nt.diag.doh.unexpected_fmt", "DoH beklenmeyen yanıt döndürdü (HTTP {0}, {1} ms).", statusCode, elapsedMs);
-                row.Recommendation = L.T("nt.diag.doh.unexpected_rec", "Ağınızda DoH engeli olabilir; DPI motorunu ve Port 5353 DNS seçeneğini deneyin.");
-                return row;
-            }
-
-            row.Passed = false;
-            row.Details = L.FWithFallback("nt.diag.doh.unreachable_fmt", "1.1.1.1 DoH erişilemedi ({0}).", string.IsNullOrEmpty(err) ? "Bilinmeyen hata" : err);
-            row.Recommendation = L.T("nt.diag.doh.unreachable_rec", "İnternet bağlantınızı veya güvenlik duvarınızı kontrol edin; DNS olarak AdGuard/OpenDNS (Port 5353) deneyin.");
-            return row;
-        }
-
-        private static void EnsureTls12()
-        {
-            try
-            {
-                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
-            }
-            catch
-            {
-            }
-        }
-
-        private static bool TryHttpRequest(
-            string url,
-            string method,
-            string acceptHeader,
-            int timeoutMs,
-            bool readBody,
-            out int statusCode,
-            out string responseBody,
-            out int elapsedMs,
-            out string errorMessage,
-            bool forceFreshConnection = false)
-        {
-            statusCode = 0;
-            responseBody = null;
-            elapsedMs = 0;
-            errorMessage = null;
-
-            EnsureTls12();
-            Stopwatch sw = Stopwatch.StartNew();
-
-            HttpWebRequest req = null;
-            string connGroupName = null;
-            try
-            {
-                req = (HttpWebRequest)WebRequest.Create(url);
-                req.Method = method;
-                req.Timeout = timeoutMs;
-                req.ReadWriteTimeout = timeoutMs;
-                req.AllowAutoRedirect = true;
-                req.KeepAlive = false;
-                if (forceFreshConnection)
-                {
-                    connGroupName = Guid.NewGuid().ToString("N");
-                    req.ConnectionGroupName = connGroupName;
-                }
-                req.UserAgent = BrandName + "/" + CurrentVersion;
-                if (!string.IsNullOrEmpty(acceptHeader))
-                {
-                    req.Accept = acceptHeader;
-                }
-
-                int reqTimedOut = 0;
-                int reqEnded = 0;
-                WaitHandle respWaitHandle = null;
-                HttpWebResponse resp = null;
-                try
-                {
-                    IAsyncResult ar = req.BeginGetResponse(
-                        delegate(IAsyncResult asyncRes)
-                        {
-                            if (Interlocked.CompareExchange(ref reqTimedOut, 0, 0) != 0 &&
-                                Interlocked.Exchange(ref reqEnded, 1) == 0)
-                            {
-                                try
-                                {
-                                    WebResponse lateResp = req.EndGetResponse(asyncRes);
-                                    if (lateResp != null)
-                                    {
-                                        lateResp.Close();
-                                    }
-                                }
-                                catch
-                                {
-                                }
-                            }
-                        },
-                        null);
-
-                    respWaitHandle = ar.AsyncWaitHandle;
-                    if (!respWaitHandle.WaitOne(timeoutMs))
-                    {
-                        Interlocked.Exchange(ref reqTimedOut, 1);
-                        try { req.Abort(); } catch { }
-                        if (ar.IsCompleted && Interlocked.Exchange(ref reqEnded, 1) == 0)
-                        {
-                            try
-                            {
-                                WebResponse lateResp = req.EndGetResponse(ar);
-                                if (lateResp != null)
-                                {
-                                    lateResp.Close();
-                                }
-                            }
-                            catch
-                            {
-                            }
-                        }
-                        sw.Stop();
-                        elapsedMs = (int)sw.ElapsedMilliseconds;
-                        errorMessage = L.T("nt.status.timeout", "Zaman aşımı");
-                        return false;
-                    }
-
-                    if (Interlocked.Exchange(ref reqEnded, 1) == 0)
-                    {
-                        resp = (HttpWebResponse)req.EndGetResponse(ar);
-                    }
-                }
-                finally
-                {
-                    if (respWaitHandle != null)
-                    {
-                        try { respWaitHandle.Close(); } catch { }
-                    }
-                }
-
-                if (resp == null)
-                {
-                    sw.Stop();
-                    elapsedMs = (int)sw.ElapsedMilliseconds;
-                    errorMessage = L.T("nt.status.timeout", "Zaman aşımı");
-                    return false;
-                }
-
-                using (resp)
-                {
-                    statusCode = (int)resp.StatusCode;
-                    if (readBody)
-                    {
-                        using (Stream stream = resp.GetResponseStream())
-                        {
-                            if (stream != null)
-                            {
-                                const int maxResponseBytes = 2 * 1024 * 1024;
-                                long maxBodyElapsedMs = Math.Max((long)timeoutMs * 2L, 10000L);
-                                using (MemoryStream ms = new MemoryStream())
-                                {
-                                    byte[] buf = new byte[8192];
-                                    int n;
-                                    while ((n = stream.Read(buf, 0, buf.Length)) > 0)
-                                    {
-                                        if (sw.ElapsedMilliseconds > maxBodyElapsedMs)
-                                        {
-                                            throw new WebException("Zaman aşımı", WebExceptionStatus.Timeout);
-                                        }
-                                        int remaining = maxResponseBytes - (int)ms.Length;
-                                        if (remaining <= 0)
-                                        {
-                                            break;
-                                        }
-                                        int toWrite = n <= remaining ? n : remaining;
-                                        ms.Write(buf, 0, toWrite);
-                                        if (toWrite < n)
-                                        {
-                                            break;
-                                        }
-                                    }
-                                    ms.Position = 0;
-                                    using (StreamReader reader = new StreamReader(ms, Encoding.UTF8, true))
-                                    {
-                                        responseBody = reader.ReadToEnd();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    sw.Stop();
-                    elapsedMs = (int)sw.ElapsedMilliseconds;
-                    return true;
-                }
-            }
-            catch (WebException wex)
-            {
-                sw.Stop();
-                elapsedMs = (int)sw.ElapsedMilliseconds;
-
-                if (wex.Response != null)
-                {
-                    using (WebResponse rawErrResp = wex.Response)
-                    {
-                        HttpWebResponse errResp = rawErrResp as HttpWebResponse;
-                        if (errResp != null)
-                        {
-                            statusCode = (int)errResp.StatusCode;
-                        }
-                    }
-                    errorMessage = statusCode > 0 ? string.Format("HTTP {0}", statusCode) : wex.Message;
-                }
-                else
-                {
-                    errorMessage = DescribeWebExceptionStatus(wex);
-                }
-                return false;
-            }
-            catch (Exception ex)
-            {
-                sw.Stop();
-                elapsedMs = (int)sw.ElapsedMilliseconds;
-                errorMessage = ex.Message;
-                return false;
-            }
-            finally
-            {
-                if (!string.IsNullOrEmpty(connGroupName) && req != null)
-                {
-                    try { req.ServicePoint.CloseConnectionGroup(connGroupName); } catch { }
-                }
-            }
-        }
-
-        private static string DescribeWebExceptionStatus(WebException wex)
-        {
-            if (wex.Status == WebExceptionStatus.Timeout || wex.Status == WebExceptionStatus.RequestCanceled)
-            {
-                return "Zaman aşımı";
-            }
-            if (wex.Status == WebExceptionStatus.NameResolutionFailure)
-            {
-                return "DNS çözümlenemedi";
-            }
-            if (wex.Status == WebExceptionStatus.TrustFailure || wex.Status == WebExceptionStatus.SecureChannelFailure)
-            {
-                return "TLS/SSL el sıkışma hatası";
-            }
-            if (wex.Status == WebExceptionStatus.ConnectFailure)
-            {
-                return "Sunucuya bağlanılamadı";
-            }
-            if (wex.Status == WebExceptionStatus.ConnectionClosed ||
-                wex.Status == WebExceptionStatus.ReceiveFailure ||
-                wex.Status == WebExceptionStatus.SendFailure)
-            {
-                return "Bağlantı sıfırlandı (DPI/Engel)";
-            }
-            return wex.Message;
-        }
-
-        private static string NormalizeVersionString(string rawVersion)
-        {
-            if (string.IsNullOrEmpty(rawVersion))
-            {
-                return string.Empty;
-            }
-
-            string trimmed = rawVersion.Trim();
-            if (trimmed.Length > 0 && (trimmed[0] == 'v' || trimmed[0] == 'V'))
-            {
-                trimmed = trimmed.Substring(1).Trim();
-            }
-            return trimmed;
-        }
-
-        private static int CompareVersionStrings(string candidate, string current)
-        {
-            int[] cParts;
-            bool cPre;
-            int[] curParts;
-            bool curPre;
-
-            if (!TryParseVersionParts(candidate, out cParts, out cPre) ||
-                !TryParseVersionParts(current, out curParts, out curPre))
-            {
-                string left = candidate == null ? string.Empty : candidate;
-                string right = current == null ? string.Empty : current;
-                return string.Compare(left, right, StringComparison.OrdinalIgnoreCase);
-            }
-
-            int maxLen = cParts.Length > curParts.Length ? cParts.Length : curParts.Length;
-            for (int i = 0; i < maxLen; i++)
-            {
-                int a = i < cParts.Length ? cParts[i] : 0;
-                int b = i < curParts.Length ? curParts[i] : 0;
-                if (a != b)
-                {
-                    return a > b ? 1 : -1;
-                }
-            }
-
-            if (cPre != curPre)
-            {
-                return cPre ? -1 : 1;
-            }
-            return 0;
-        }
-
-        private static bool TryParseVersionParts(string version, out int[] parts, out bool isPreRelease)
-        {
-            parts = null;
-            isPreRelease = false;
-
-            string norm = NormalizeVersionString(version);
-            if (string.IsNullOrEmpty(norm))
-            {
-                return false;
-            }
-
-            int plusIdx = norm.IndexOf('+');
-            if (plusIdx >= 0)
-            {
-                norm = norm.Substring(0, plusIdx);
-            }
-
-            int dashIdx = norm.IndexOf('-');
-            if (dashIdx >= 0)
-            {
-                isPreRelease = true;
-                norm = norm.Substring(0, dashIdx);
-            }
-
-            string[] tokens = norm.Split('.');
-            if (tokens.Length == 0)
-            {
-                return false;
-            }
-
-            parts = new int[tokens.Length];
-            for (int i = 0; i < tokens.Length; i++)
-            {
-                int num;
-                if (!int.TryParse(tokens[i], out num) || num < 0)
-                {
-                    return false;
-                }
-                parts[i] = num;
-            }
-
-            return true;
-        }
-
-        private static bool TryFindLatestRobloxConnectInLog(
-            string filePath,
-            out string ipStr,
-            out string portStr,
-            out bool sawDisconnectAfterLastConnect)
-        {
-            ipStr = null;
-            portStr = null;
-            sawDisconnectAfterLastConnect = false;
-
-            const int ChunkSize = 256 * 1024;
-            const int OverlapBytes = 256;
-            const long MaxScanBytes = 32L * 1024L * 1024L;
-
-            using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-            {
-                long fileLen = fs.Length;
-                if (fileLen <= 0)
-                {
-                    return false;
-                }
-
-                long minPos = fileLen > MaxScanBytes ? fileLen - MaxScanBytes : 0;
-                long chunkEnd = fileLen;
-                bool sawNewerDisconnect = false;
-                byte[] buf = new byte[ChunkSize];
-
-                while (chunkEnd > minPos)
-                {
-                    long chunkStart = chunkEnd - ChunkSize;
-                    if (chunkStart < minPos)
-                    {
-                        chunkStart = minPos;
-                    }
-
-                    int toRead = (int)(chunkEnd - chunkStart);
-                    fs.Seek(chunkStart, SeekOrigin.Begin);
-
-                    int offset = 0;
-                    while (offset < toRead)
-                    {
-                        int read = fs.Read(buf, offset, toRead - offset);
-                        if (read <= 0)
-                        {
-                            break;
-                        }
-                        offset += read;
-                    }
-
-                    if (offset > 0)
-                    {
-                        int decodeStart = 0;
-                        if (chunkStart > 0)
-                        {
-                            // Skip leading UTF-8 continuation bytes (10xxxxxx) if chunkStart landed mid-character
-                            int maxSkip = offset < 4 ? offset : 4;
-                            while (decodeStart < maxSkip && (buf[decodeStart] & 0xC0) == 0x80)
-                            {
-                                decodeStart++;
-                            }
-                        }
-
-                        string chunkText = decodeStart < offset
-                            ? Encoding.UTF8.GetString(buf, decodeStart, offset - decodeStart)
-                            : string.Empty;
-
-                        if (!string.IsNullOrEmpty(chunkText))
-                        {
-                            MatchCollection matches = RobloxConnectRegex.Matches(chunkText);
-                            if (matches.Count > 0)
-                            {
-                                Match lastInChunk = matches[matches.Count - 1];
-                                int afterIdx = lastInChunk.Index + lastInChunk.Length;
-                                bool disconnectedInSameChunk =
-                                    afterIdx < chunkText.Length &&
-                                    RobloxDisconnectRegex.IsMatch(chunkText, afterIdx);
-
-                                if (sawNewerDisconnect || disconnectedInSameChunk)
-                                {
-                                    sawDisconnectAfterLastConnect = true;
-                                    return false;
-                                }
-
-                                ipStr = lastInChunk.Groups[1].Value;
-                                portStr = lastInChunk.Groups[2].Value;
-                                return true;
-                            }
-
-                            if (!sawNewerDisconnect && RobloxDisconnectRegex.IsMatch(chunkText))
-                            {
-                                sawNewerDisconnect = true;
-                            }
-                        }
-                    }
-
-                    if (chunkStart <= minPos)
-                    {
-                        break;
-                    }
-
-                    long nextEnd = chunkStart + OverlapBytes;
-                    if (nextEnd >= chunkEnd)
-                    {
-                        break;
-                    }
-                    chunkEnd = nextEnd;
-                }
-            }
-
-            return false;
-        }
-
-        private static string MapRobloxServerRegion(IPAddress ip)
-        {
-            bool isEuropean;
-            return MapRobloxServerRegion(ip, out isEuropean);
-        }
-
-        private static string MapRobloxServerRegion(IPAddress ip, out bool isEuropean)
-        {
-            isEuropean = false;
-            if (ip == null)
-            {
-                return L.T("nt.roblox.game_server", "Roblox Oyun Sunucusu");
-            }
-
-            byte[] b = ip.GetAddressBytes();
-            if (b.Length == 4 && b[0] == 128 && b[1] == 116)
-            {
-                byte sub = b[2];
-                if (sub == 5 || sub == 44 || sub == 123)
-                {
-                    isEuropean = true;
-                    return "Frankfurt (DE)";
-                }
-                if (sub == 21 || sub == 121)
-                {
-                    isEuropean = true;
-                    return "Amsterdam (NL)";
-                }
-                if (sub == 33 || sub == 119)
-                {
-                    isEuropean = true;
-                    return L.T("nt.roblox.london", "Londra (UK)");
-                }
-                if (sub == 31 || sub == 124)
-                {
-                    isEuropean = true;
-                    return L.T("nt.roblox.warsaw", "Varşova (PL)");
-                }
-                if (sub == 4 || sub == 122)
-                {
-                    isEuropean = true;
-                    return "Paris (FR)";
-                }
-                if (IsUsNorthAmericaRobloxSubnet(sub))
-                {
-                    isEuropean = false;
-                    return L.T("nt.roblox.us", "Kuzey Amerika (US)");
-                }
-                if (sub == 50 || sub == 54 || sub == 98 || sub == 105 || sub == 120)
-                {
-                    isEuropean = false;
-                    return L.T("nt.roblox.asia", "Asya (SG/JP)");
-                }
-                isEuropean = false;
-                return L.T("nt.roblox.global", "Roblox Global Sunucu");
-            }
-
-            return L.T("nt.roblox.game_server", "Roblox Oyun Sunucusu");
-        }
-
-        private static bool IsUsNorthAmericaRobloxSubnet(byte sub)
-        {
-            switch (sub)
-            {
-                case 1:
-                case 11:
-                case 13:
-                case 22:
-                case 23:
-                case 32:
-                case 45:
-                case 48:
-                case 51:
-                case 53:
-                case 55:
-                case 56:
-                case 63:
-                case 67:
-                case 74:
-                case 80:
-                case 86:
-                case 95:
-                case 97:
-                case 99:
-                case 102:
-                case 104:
-                case 115:
-                case 116:
-                case 117:
-                    return true;
-                default:
-                    return false;
-            }
-        }
-
-        public static bool QuickCheckHttpsConnectivity(int timeoutMs = 2500)
-        {
-            string[] probeUrls = new string[]
-            {
-                "https://www.roblox.com",
-                "https://discord.com"
-            };
-
-            for (int i = 0; i < probeUrls.Length; i++)
-            {
-                int statusCode;
-                string body;
-                int elapsedMs;
-                string err;
-                bool ok = TryHttpRequest(probeUrls[i], "HEAD", null, timeoutMs, false, out statusCode, out body, out elapsedMs, out err, true);
-                if (ok || (statusCode >= 200 && statusCode < 500 && statusCode != 451))
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        internal static bool IsBogonOrPrivateIpv4(string ipStr)
-        {
-            if (string.IsNullOrEmpty(ipStr))
-            {
-                return true;
-            }
-
-            IPAddress addr;
-            if (!IPAddress.TryParse(ipStr, out addr) || addr.AddressFamily != AddressFamily.InterNetwork)
-            {
-                return true;
-            }
-
-            byte[] b = addr.GetAddressBytes();
-            if (b.Length != 4)
-            {
-                return true;
-            }
-
-            // 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8, >=224.0.0.0 (Multicast/Reserved)
-            if (b[0] == 0 || b[0] == 10 || b[0] == 127 || b[0] >= 224)
-            {
-                return true;
-            }
-            // 100.64.0.0/10 (Carrier-Grade NAT / ISP internal sinkhole)
-            if (b[0] == 100 && b[1] >= 64 && b[1] <= 127)
-            {
-                return true;
-            }
-            // 169.254.0.0/16 (Link-local)
-            if (b[0] == 169 && b[1] == 254)
-            {
-                return true;
-            }
-            // 172.16.0.0/12
-            if (b[0] == 172 && b[1] >= 16 && b[1] <= 31)
-            {
-                return true;
-            }
-            // 192.168.0.0/16, 192.0.0.0/24, 192.0.2.0/24
-            if (b[0] == 192 && (b[1] == 168 || (b[1] == 0 && (b[2] == 0 || b[2] == 2))))
-            {
-                return true;
-            }
-            // 198.18.0.0/15, 198.51.100.0/24
-            if (b[0] == 198 && (b[1] == 18 || b[1] == 19 || (b[1] == 51 && b[2] == 100)))
-            {
-                return true;
-            }
-            // 203.0.113.0/24
-            if (b[0] == 203 && b[1] == 0 && b[2] == 113)
-            {
-                return true;
-            }
-
-            return false;
-        }
-
-        private static string EnsureCompleteProbeBlacklistPath(string blacklistPath)
-        {
-            string resolved = blacklistPath;
-            if (string.IsNullOrEmpty(resolved) || !File.Exists(resolved))
-            {
-                resolved = ResolveFilePathInAppOrCwd(Path.Combine("lists", "roblox_discord_only.txt"));
-            }
-
-            HashSet<string> existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (!string.IsNullOrEmpty(resolved) && File.Exists(resolved))
-            {
-                try
-                {
-                    string[] lines = File.ReadAllLines(resolved, Encoding.UTF8);
-                    for (int i = 0; i < lines.Length; i++)
-                    {
-                        string t = lines[i] != null ? lines[i].Trim() : string.Empty;
-                        if (t.Length > 0 && t[0] != '#')
-                        {
-                            existing.Add(t);
-                        }
-                    }
-                }
-                catch
-                {
-                }
-            }
-
-            string[] requiredProbeRoots = new string[] { "roblox.com", "rbxcdn.com", "discord.com" };
-            bool allPresent = true;
-            for (int i = 0; i < requiredProbeRoots.Length; i++)
-            {
-                if (!existing.Contains(requiredProbeRoots[i]))
-                {
-                    allPresent = false;
-                    existing.Add(requiredProbeRoots[i]);
-                }
-            }
-
-            if (allPresent && !string.IsNullOrEmpty(resolved) && File.Exists(resolved))
-            {
-                return resolved;
-            }
-
-            try
-            {
-                string tempFile = Path.Combine(Path.GetTempPath(), "SandDPI_ProbeList_" + Guid.NewGuid().ToString("N") + ".txt");
-                List<string> merged = new List<string>(existing);
-                File.WriteAllLines(tempFile, merged.ToArray(), new UTF8Encoding(false));
-                return tempFile;
-            }
-            catch
-            {
-                return resolved;
-            }
-        }
-
-        private static string SanitizePathText(string text)
-        {
-            if (string.IsNullOrEmpty(text) || text.IndexOf(":\\", StringComparison.Ordinal) < 0)
-            {
-                return text;
-            }
-
-            return PathSanitizeRegex.Replace(
-                text,
-                delegate(Match m)
-                {
+                    ServiceController dev = devices[i];
                     try
                     {
-                        string name = Path.GetFileName(m.Value);
-                        return string.IsNullOrEmpty(name) ? "[yol]" : name;
+                        string dname = dev.ServiceName == null ? string.Empty : dev.ServiceName;
+                        bool isWinDivert14 = string.Equals(dname, "WinDivert14", StringComparison.OrdinalIgnoreCase);
+                        bool isWinDivert = string.Equals(dname, "WinDivert", StringComparison.OrdinalIgnoreCase);
+                        if (!isWinDivert14 && !isWinDivert)
+                        {
+                            continue;
+                        }
+
+                        ServiceControllerStatus st = dev.Status;
+                        if (isWinDivert14 &&
+                            (st == ServiceControllerStatus.Running ||
+                             st == ServiceControllerStatus.StartPending ||
+                             st == ServiceControllerStatus.StopPending ||
+                             st == ServiceControllerStatus.Paused))
+                        {
+                            if (seen.Add("WinDivert14"))
+                            {
+                                conflicts.Add("WinDivert14 Çekirdek Sürücüsü (Eski GoodbyeDPI — " + st + ")");
+                            }
+                        }
+                        else if (isWinDivert &&
+                                 (st == ServiceControllerStatus.StopPending ||
+                                  st == ServiceControllerStatus.StartPending))
+                        {
+                            if (seen.Add("WinDivertStuck"))
+                            {
+                                conflicts.Add("WinDivert Çekirdek Sürücüsü (Takılı: " + st + ")");
+                            }
+                        }
                     }
                     catch
                     {
-                        return "[yol]";
                     }
-                });
-        }
-
-        private static bool IsVirtualOrTunnelNic(NetworkInterface nic)
-        {
-            if (nic == null ||
-                nic.OperationalStatus != OperationalStatus.Up ||
-                nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
-                nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel ||
-                !nic.Supports(NetworkInterfaceComponent.IPv4))
+                    finally
+                    {
+                        dev.Dispose();
+                    }
+                }
+            }
+            catch (Exception ex)
             {
-                return true;
+                ErrorLogger.Warn("Diagnostics", "Çekirdek sürücü (GetDevices) taraması hatası: " + ex.Message);
             }
 
-            string desc = nic.Description == null ? string.Empty : nic.Description;
-            string name = nic.Name == null ? string.Empty : nic.Name;
-            return IsVirtualNicText(desc) || IsVirtualNicText(name);
-        }
-
-        private static bool IsVirtualNicText(string text)
-        {
-            if (string.IsNullOrEmpty(text))
-            {
-                return false;
-            }
-
-            return text.IndexOf("Loopback", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   text.IndexOf("WAN Miniport", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   text.IndexOf("Hyper-V", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   text.IndexOf("VMware", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   text.IndexOf("VirtualBox", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   text.IndexOf("Virtual", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   text.IndexOf("vEthernet", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   text.IndexOf("Teredo", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   text.IndexOf("6to4", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   text.IndexOf("ISATAP", StringComparison.OrdinalIgnoreCase) >= 0;
-        }
-
-        private static List<string> GetActivePhysicalIpv4NicGuids()
-        {
-            List<string> guids = new List<string>();
+            // 4. Detect active VPN tunnel NICs (Up + virtual/tunnel + has default IPv4 gateway)
             try
             {
                 NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
                 for (int i = 0; i < nics.Length; i++)
                 {
                     NetworkInterface nic = nics[i];
-                    if (IsVirtualOrTunnelNic(nic) || string.IsNullOrEmpty(nic.Id))
+                    if (IsActiveVpnTunnelNic(nic))
                     {
-                        continue;
-                    }
-
-                    bool hasRoutableIpv4 = false;
-                    IPInterfaceProperties ipProps = nic.GetIPProperties();
-                    if (ipProps != null && ipProps.UnicastAddresses != null)
-                    {
-                        UnicastIPAddressInformationCollection addrs = ipProps.UnicastAddresses;
-                        for (int a = 0; a < addrs.Count; a++)
+                        string nicLabel = !string.IsNullOrEmpty(nic.Name) ? nic.Name : nic.Description;
+                        string key = "VPN:" + nicLabel;
+                        if (seen.Add(key))
                         {
-                            IPAddress addr = addrs[a].Address;
-                            if (addr != null && addr.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(addr))
-                            {
-                                byte[] bytes = addr.GetAddressBytes();
-                                if (!(bytes[0] == 169 && bytes[1] == 254))
-                                {
-                                    hasRoutableIpv4 = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-
-                    if (!hasRoutableIpv4)
-                    {
-                        continue;
-                    }
-
-                    using (RegistryKey regNic = Registry.LocalMachine.OpenSubKey(TcpipInterfacesRegPath + "\\" + nic.Id, false))
-                    {
-                        if (regNic != null)
-                        {
-                            guids.Add(nic.Id);
+                            conflicts.Add("Aktif VPN Tüneli (" + nicLabel + ")");
                         }
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                ErrorLogger.Warn("Diagnostics", "VPN bağdaştırıcı taraması hatası: " + ex.Message);
             }
 
-            return guids;
+            if (conflicts.Count == 0)
+            {
+                row.Passed = true;
+                row.Details = L.T("nt.diag.conflicts.ok_details", "Çakışan DPI aracı (GoodbyeDPI/winws/ByeDPI), aktif VPN tüneli, takılı sürücü veya antivirüs engeli algılanmadı.");
+                row.Recommendation = L.T("nt.diag.conflicts.ok_rec", "Ek işlem gerekmiyor.");
+            }
+            else
+            {
+                row.Passed = false;
+                row.Details = L.FWithFallback("nt.diag.conflicts.found_fmt", "Algılanan çakışmalar: {0}", string.Join(", ", conflicts.ToArray()));
+                row.Recommendation = hasAntivirusConflict
+                    ? L.T("nt.diag.conflicts.kaspersky_rec", "Antivirüs/filtreleme yazılımı (Kaspersky, ESET, Avast/AVG, Bitdefender, Malwarebytes, AdGuard) kullanıyorsanız WinDivert64.sys dosyasını istisna listesine ekleyin; diğer DPI veya VPN servislerini kapatın.")
+                    : L.T("nt.diag.conflicts.other_rec", "Çakışan DPI araçlarını (GoodbyeDPI/winws/ByeDPI), aktif VPN tünellerini veya ExitLag/WARP servisini durdurup motoru yeniden başlatın.");
+            }
+
+            return row;
         }
 
-        private static bool ApplyLatencyTweaksInternal(out string message)
-        {
-            using (RegistryKey mmKey = Registry.LocalMachine.OpenSubKey(MultimediaSysProfileRegPath, true))
-            {
-                if (mmKey == null)
-                {
-                    message = "Multimedya sistem profili kayıt defteri anahtarı bulunamadı.";
-                    return false;
-                }
-
-                using (RegistryKey backupRoot = Registry.LocalMachine.CreateSubKey(LatencyBackupRegPath))
-                {
-                    if (backupRoot == null)
-                    {
-                        message = "Yedek kayıt defteri anahtarı oluşturulamadı.";
-                        return false;
-                    }
-
-                    int alreadySavedVal;
-                    bool hasRootBackup = TryReadRegistryInt32(backupRoot, "BackupSaved", out alreadySavedVal) && alreadySavedVal == 1;
-                    if (!hasRootBackup)
-                    {
-                        // Preserve original pre-tweak values if a legacy HKCU backup exists from an older version
-                        if (TryMigrateLegacyHkcuLatencyBackup(backupRoot))
-                        {
-                            hasRootBackup = true;
-                        }
-                        else
-                        {
-                            BackupRegistryDword(mmKey, backupRoot, "NetworkThrottlingIndex");
-                        }
-                    }
-
-                    mmKey.SetValue("NetworkThrottlingIndex", unchecked((int)0xFFFFFFFF), RegistryValueKind.DWord);
-
-                    List<string> nicGuids = GetActivePhysicalIpv4NicGuids();
-                    int updatedNics = 0;
-                    using (RegistryKey ifacesBackup = backupRoot.CreateSubKey("Interfaces"))
-                    {
-                        for (int i = 0; i < nicGuids.Count; i++)
-                        {
-                            string guid = nicGuids[i];
-                            using (RegistryKey nicKey = Registry.LocalMachine.OpenSubKey(TcpipInterfacesRegPath + "\\" + guid, true))
-                            {
-                                if (nicKey == null)
-                                {
-                                    continue;
-                                }
-
-                                if (ifacesBackup != null)
-                                {
-                                    using (RegistryKey nicBackup = ifacesBackup.CreateSubKey(guid))
-                                    {
-                                        if (nicBackup != null)
-                                        {
-                                            int nicSavedVal;
-                                            if (!TryReadRegistryInt32(nicBackup, "BackupSaved", out nicSavedVal) || nicSavedVal != 1)
-                                            {
-                                                BackupRegistryDword(nicKey, nicBackup, "TcpAckFrequency");
-                                                BackupRegistryDword(nicKey, nicBackup, "TCPNoDelay");
-                                                nicBackup.SetValue("BackupSaved", 1, RegistryValueKind.DWord);
-                                            }
-                                        }
-                                    }
-                                }
-
-                                nicKey.SetValue("TcpAckFrequency", 1, RegistryValueKind.DWord);
-                                nicKey.SetValue("TCPNoDelay", 1, RegistryValueKind.DWord);
-                                updatedNics++;
-                            }
-                        }
-                    }
-
-                    backupRoot.SetValue("BackupSaved", 1, RegistryValueKind.DWord);
-                    // Clean up any legacy HKCU backup once HKLM backup is safely committed
-                    TryDeleteRegistrySubKeyTree(Registry.CurrentUser, LatencyBackupRegPath);
-
-                    message = string.Format(
-                        "Windows ağ gecikme ince ayarı uygulandı ({0} etkin bağdaştırıcı optimize edildi, orijinal değerler yedeklendi).",
-                        updatedNics);
-                    return true;
-                }
-            }
-        }
-
-        private static bool RestoreLatencyTweaksInternal(out string message)
-        {
-            using (RegistryKey mmKey = Registry.LocalMachine.OpenSubKey(MultimediaSysProfileRegPath, true))
-            {
-                if (mmKey == null)
-                {
-                    message = "Multimedya sistem profili kayıt defteri anahtarı bulunamadı.";
-                    return false;
-                }
-
-                int restoredNics;
-                bool restoredFromBackup = TryRestoreLatencyFromBackupRoot(Registry.LocalMachine, mmKey, out restoredNics);
-                if (!restoredFromBackup)
-                {
-                    // Fallback to legacy HKCU backup from older versions if HKLM backup is absent/incomplete
-                    restoredFromBackup = TryRestoreLatencyFromBackupRoot(Registry.CurrentUser, mmKey, out restoredNics);
-                }
-
-                if (restoredFromBackup)
-                {
-                    // Backup handles are already closed before deleting both HKLM and legacy HKCU keys
-                    TryDeleteRegistrySubKeyTree(Registry.LocalMachine, LatencyBackupRegPath);
-                    TryDeleteRegistrySubKeyTree(Registry.CurrentUser, LatencyBackupRegPath);
-
-                    message = string.Format(
-                        "Orijinal Windows ağ ayarları yedekten geri yüklendi ({0} bağdaştırıcı).",
-                        restoredNics);
-                    return true;
-                }
-
-                // Clean up any partial/corrupt backup keys before falling back to Windows defaults
-                TryDeleteRegistrySubKeyTree(Registry.LocalMachine, LatencyBackupRegPath);
-                TryDeleteRegistrySubKeyTree(Registry.CurrentUser, LatencyBackupRegPath);
-
-                // Fallback when no valid backup exists: reset tweaked values to Windows defaults
-                bool changed = false;
-                int curNti;
-                if (TryReadRegistryInt32(mmKey, "NetworkThrottlingIndex", out curNti) && curNti == -1)
-                {
-                    mmKey.SetValue("NetworkThrottlingIndex", 10, RegistryValueKind.DWord);
-                    changed = true;
-                }
-
-                List<string> activeNics = GetActivePhysicalIpv4NicGuids();
-                for (int i = 0; i < activeNics.Count; i++)
-                {
-                    using (RegistryKey nicKey = Registry.LocalMachine.OpenSubKey(TcpipInterfacesRegPath + "\\" + activeNics[i], true))
-                    {
-                        if (nicKey == null)
-                        {
-                            continue;
-                        }
-                        if (nicKey.GetValue("TcpAckFrequency") != null)
-                        {
-                            nicKey.DeleteValue("TcpAckFrequency", false);
-                            changed = true;
-                        }
-                        if (nicKey.GetValue("TCPNoDelay") != null)
-                        {
-                            nicKey.DeleteValue("TCPNoDelay", false);
-                            changed = true;
-                        }
-                    }
-                }
-
-                message = changed
-                    ? "Windows ağ ayarları varsayılan değerlere döndürüldü."
-                    : "Ağ ayarları zaten varsayılan durumda.";
-                return true;
-            }
-        }
-
-        private static bool TryRestoreLatencyFromBackupRoot(RegistryKey hiveRoot, RegistryKey mmKey, out int restoredNics)
-        {
-            restoredNics = 0;
-            using (RegistryKey backupRoot = hiveRoot.OpenSubKey(LatencyBackupRegPath, false))
-            {
-                if (backupRoot == null)
-                {
-                    return false;
-                }
-
-                int savedVal;
-                if (!TryReadRegistryInt32(backupRoot, "BackupSaved", out savedVal) || savedVal != 1)
-                {
-                    return false;
-                }
-
-                RestoreRegistryDword(mmKey, backupRoot, "NetworkThrottlingIndex");
-
-                using (RegistryKey ifacesBackup = backupRoot.OpenSubKey("Interfaces", false))
-                {
-                    if (ifacesBackup != null)
-                    {
-                        string[] nicGuids = ifacesBackup.GetSubKeyNames();
-                        for (int i = 0; i < nicGuids.Length; i++)
-                        {
-                            string guid = nicGuids[i];
-                            Guid parsedNicGuid;
-                            if (string.IsNullOrEmpty(guid) || !Guid.TryParse(guid, out parsedNicGuid))
-                            {
-                                continue;
-                            }
-                            string canonicalGuid = parsedNicGuid.ToString("B");
-                            using (RegistryKey nicBackup = ifacesBackup.OpenSubKey(guid, false))
-                            using (RegistryKey nicKey = Registry.LocalMachine.OpenSubKey(TcpipInterfacesRegPath + "\\" + canonicalGuid, true))
-                            {
-                                if (nicBackup != null && nicKey != null)
-                                {
-                                    RestoreRegistryDword(nicKey, nicBackup, "TcpAckFrequency");
-                                    RestoreRegistryDword(nicKey, nicBackup, "TCPNoDelay");
-                                    restoredNics++;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                return true;
-            }
-        }
-
-        private static bool TryMigrateLegacyHkcuLatencyBackup(RegistryKey hklmBackupRoot)
-        {
-            try
-            {
-                using (RegistryKey legacyRoot = Registry.CurrentUser.OpenSubKey(LatencyBackupRegPath, false))
-                {
-                    int savedVal;
-                    if (legacyRoot == null || !TryReadRegistryInt32(legacyRoot, "BackupSaved", out savedVal) || savedVal != 1)
-                    {
-                        return false;
-                    }
-
-                    CopyBackupDwordRecord(legacyRoot, hklmBackupRoot, "NetworkThrottlingIndex");
-
-                    using (RegistryKey legacyIfaces = legacyRoot.OpenSubKey("Interfaces", false))
-                    {
-                        if (legacyIfaces != null)
-                        {
-                            using (RegistryKey hklmIfaces = hklmBackupRoot.CreateSubKey("Interfaces"))
-                            {
-                                if (hklmIfaces != null)
-                                {
-                                    string[] nicGuids = legacyIfaces.GetSubKeyNames();
-                                    for (int i = 0; i < nicGuids.Length; i++)
-                                    {
-                                        string guid = nicGuids[i];
-                                        Guid parsedNicGuid;
-                                        if (string.IsNullOrEmpty(guid) || !Guid.TryParse(guid, out parsedNicGuid))
-                                        {
-                                            continue;
-                                        }
-                                        string canonicalGuid = parsedNicGuid.ToString("B");
-                                        using (RegistryKey legacyNic = legacyIfaces.OpenSubKey(guid, false))
-                                        using (RegistryKey hklmNic = hklmIfaces.CreateSubKey(canonicalGuid))
-                                        {
-                                            if (legacyNic != null && hklmNic != null)
-                                            {
-                                                CopyBackupDwordRecord(legacyNic, hklmNic, "TcpAckFrequency");
-                                                CopyBackupDwordRecord(legacyNic, hklmNic, "TCPNoDelay");
-                                                hklmNic.SetValue("BackupSaved", 1, RegistryValueKind.DWord);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    hklmBackupRoot.SetValue("BackupSaved", 1, RegistryValueKind.DWord);
-                    return true;
-                }
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        private static void CopyBackupDwordRecord(RegistryKey sourceBackup, RegistryKey destBackup, string valueName)
-        {
-            int existedVal;
-            if (!TryReadRegistryInt32(sourceBackup, valueName + "_Existed", out existedVal))
-            {
-                return;
-            }
-
-            if (existedVal == 1)
-            {
-                int origVal;
-                if (TryReadRegistryInt32(sourceBackup, valueName + "_Value", out origVal))
-                {
-                    destBackup.SetValue(valueName + "_Existed", 1, RegistryValueKind.DWord);
-                    destBackup.SetValue(valueName + "_Value", origVal, RegistryValueKind.DWord);
-                }
-            }
-            else if (existedVal == 0)
-            {
-                destBackup.SetValue(valueName + "_Existed", 0, RegistryValueKind.DWord);
-            }
-        }
-
-        private static bool ValidateLatencyBackupKey(RegistryKey backupKey, out bool hasValidSavedFlag)
-        {
-            hasValidSavedFlag = false;
-            try
-            {
-                backupKey.GetValueNames();
-                object savedObj = backupKey.GetValue("BackupSaved");
-                if (savedObj != null)
-                {
-                    int savedVal;
-                    if (!TryReadRegistryInt32(backupKey, "BackupSaved", out savedVal) || (savedVal != 0 && savedVal != 1))
-                    {
-                        return false;
-                    }
-                    hasValidSavedFlag = savedVal == 1;
-                }
-
-                string[] subKeys = backupKey.GetSubKeyNames();
-                if (subKeys != null)
-                {
-                    for (int s = 0; s < subKeys.Length; s++)
-                    {
-                        using (RegistryKey sub = backupKey.OpenSubKey(subKeys[s], false))
-                        {
-                            if (sub != null)
-                            {
-                                sub.GetValueNames();
-                            }
-                        }
-                    }
-                }
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        private static bool TryReadRegistryInt32(RegistryKey key, string valueName, out int value)
-        {
-            value = 0;
-            if (key == null || string.IsNullOrEmpty(valueName))
-            {
-                return false;
-            }
-
-            try
-            {
-                object raw = key.GetValue(valueName);
-                if (raw == null)
-                {
-                    return false;
-                }
-
-                if (raw is int)
-                {
-                    value = (int)raw;
-                    return true;
-                }
-                if (raw is uint)
-                {
-                    value = unchecked((int)(uint)raw);
-                    return true;
-                }
-                if (raw is long)
-                {
-                    long l = (long)raw;
-                    if (l >= int.MinValue && l <= uint.MaxValue)
-                    {
-                        value = unchecked((int)l);
-                        return true;
-                    }
-                    return false;
-                }
-
-                string s = raw as string;
-                if (s != null)
-                {
-                    return int.TryParse(s.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
-                }
-
-                value = Convert.ToInt32(raw, CultureInfo.InvariantCulture);
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        private static bool TryDeleteRegistrySubKeyTree(RegistryKey root, string subKeyPath)
-        {
-            if (root == null || string.IsNullOrEmpty(subKeyPath))
-            {
-                return false;
-            }
-
-            try
-            {
-                using (RegistryKey check = root.OpenSubKey(subKeyPath, false))
-                {
-                    if (check == null)
-                    {
-                        return false;
-                    }
-                }
-                root.DeleteSubKeyTree(subKeyPath, false);
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        private static void BackupRegistryDword(RegistryKey sourceKey, RegistryKey backupKey, string valueName)
-        {
-            int existingVal;
-            if (TryReadRegistryInt32(sourceKey, valueName, out existingVal))
-            {
-                backupKey.SetValue(valueName + "_Existed", 1, RegistryValueKind.DWord);
-                backupKey.SetValue(valueName + "_Value", existingVal, RegistryValueKind.DWord);
-            }
-            else if (sourceKey.GetValue(valueName) == null)
-            {
-                backupKey.SetValue(valueName + "_Existed", 0, RegistryValueKind.DWord);
-            }
-        }
-
-        private static void RestoreRegistryDword(RegistryKey targetKey, RegistryKey backupKey, string valueName)
-        {
-            int existedVal;
-            if (!TryReadRegistryInt32(backupKey, valueName + "_Existed", out existedVal))
-            {
-                return;
-            }
-
-            if (existedVal == 1)
-            {
-                int origVal;
-                if (TryReadRegistryInt32(backupKey, valueName + "_Value", out origVal))
-                {
-                    targetKey.SetValue(valueName, origVal, RegistryValueKind.DWord);
-                }
-            }
-            else if (existedVal == 0)
-            {
-                targetKey.DeleteValue(valueName, false);
-            }
-        }
-
-        private static void SafeLog(Action<string> logger, string message)
-        {
-            if (logger != null && !string.IsNullOrEmpty(message))
-            {
-                try
-                {
-                    logger(message);
-                }
-                catch
-                {
-                }
-            }
-        }
     }
 }

@@ -1,89 +1,92 @@
-<div align="center">
-
 <p align="right">
-  <a href="README.md">🇹🇷 Türkçe</a> &nbsp;|&nbsp; <strong>🇬🇧 English</strong>
+  <a href="README.md">Türkçe</a> &nbsp;|&nbsp; <strong>English</strong>
 </p>
 
-<a href="https://github.com/SandL0J/SandDPI/releases/latest">
-  <img src="docs/assets/banner-en.svg" alt="SandDPI" width="100%">
-</a>
+# SandDPI
 
-<br><br>
+Open-source, VPN-free DPI and DNS connection utility for Windows 10/11 (x64).
 
-<p>
-  <a href="https://github.com/SandL0J/SandDPI/releases/latest">
-    <img src="https://img.shields.io/github/v/release/SandL0J/SandDPI?style=for-the-badge&logo=github&label=Release&color=10B981&labelColor=0D1520" alt="Latest Release">
-  </a>
-  <a href="https://github.com/SandL0J/SandDPI/releases">
-    <img src="https://img.shields.io/github/downloads/SandL0J/SandDPI/total?style=for-the-badge&logo=windows&label=Downloads&color=3B82F6&labelColor=0D1520" alt="Total Downloads">
-  </a>
-  <a href="https://github.com/SandL0J/SandDPI/actions/workflows/release.yml">
-    <img src="https://img.shields.io/github/actions/workflow/status/SandL0J/SandDPI/release.yml?style=for-the-badge&logo=githubactions&label=Build&labelColor=0D1520" alt="Build Status">
-  </a>
-  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0EA5E9?style=for-the-badge&logo=windows11&labelColor=0D1520" alt="Windows 10/11 x64">
-  <img src="https://img.shields.io/badge/Lang-TR%20%2F%20EN-8B5CF6?style=for-the-badge&labelColor=0D1520" alt="TR / EN">
-</p>
+[![Latest Release](https://img.shields.io/github/v/release/SandL0J/SandDPI?style=flat-square&label=Release&color=10B981)](https://github.com/SandL0J/SandDPI/releases/latest)
+[![Build](https://img.shields.io/github/actions/workflow/status/SandL0J/SandDPI/release.yml?style=flat-square&label=Build)](https://github.com/SandL0J/SandDPI/actions/workflows/release.yml)
+![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-475569?style=flat-square)
+[![License](https://img.shields.io/badge/License-GPL--3.0-475569?style=flat-square)](LICENSE)
 
-<p>
-  <a href="https://github.com/SandL0J/SandDPI/releases/latest"><strong>⬇️ Download Latest Release</strong></a>
-  &nbsp;·&nbsp;
-  <a href="#about">About</a>
-  &nbsp;·&nbsp;
-  <a href="#usage">Quick Start</a>
-  &nbsp;·&nbsp;
-  <a href="#build">Build from Source</a>
-</p>
-
-</div>
+[Download Latest Release](https://github.com/SandL0J/SandDPI/releases/latest) · [Installation](#installation) · [Usage](#usage) · [Build from Source](#build) · [Changelog](CHANGELOG.md)
 
 ---
 
 <a id="about"></a>
-## 💡 What is SandDPI?
+## About
 
-**SandDPI** is a free, open-source native Windows DPI bypass and gaming network optimizer built on in-process WinDivert 2.2 — designed to bypass ISP Deep Packet Inspection **without a VPN**, **without speed/ping loss**, and without external `.cmd` / `.bat` scripts.
+**SandDPI** is a native Windows desktop utility built on in-process WinDivert 2.2 to bypass ISP Deep Packet Inspection (DPI) and DNS restrictions without a VPN or external `.cmd` / `.bat` scripts.
 
-- **Not a VPN:** Does not route traffic through remote servers, does not change your IP, and preserves full download/gaming speeds.
-- **Independent Profile + Scope + DNS controls:** Mix and match bypass strength (*Light & Fast, Balanced, Classic, Full Power, or an 18-technique Custom Profile*), target scope (*Roblox Only, Discord Only, Roblox + Discord, Country Packs, Custom List, or All Traffic*), and DNS / encrypted DoH.
-- **Banking, Government & Anti-Cheat exemptions:** `lists/exclude_whitelist.txt` keeps banking, government, and anti-cheat/launcher traffic completely untouched.
-- **Lightest-first wizard & in-app updater:** Automatically finds the lightest working bypass for your ISP, supports Europe-only Roblox region locking, and updates itself in one click from GitHub Releases.
-- **Extensible Country Packs:** Drop any country `.txt` list into `lists/countries/` and it appears automatically in the UI with zero code changes.
+- **Not a VPN:** Does not route traffic through remote servers, does not change your IP address, and adds no tunnel overhead to downloads or games.
+- **Fast first-time setup (~10 seconds):** A 3-phase Auto-Tuner checks connectivity, detects DNS hijacking, and selects the lightest working bypass for your network.
+- **Safe default whitelist:** Defaults to **All sites** scope while keeping banking, government portals, and anti-cheat/game launchers (Valorant, EasyAC, BattlEye, Steam, Epic, etc.) untouched via `lists/exclude_whitelist.txt`.
+- **ISP presets and encrypted DNS (DoH):** Includes ready-to-use presets for Superonline Fiber, Türk Telekom, Vodafone Fiber / Net, TurkNet, and Kablonet, plus encrypted DoH and Port 5353 DNS options (Cloudflare, AdGuard, Google, OpenDNS).
+- **Reset Network and clean uninstall:** One-click recovery stops stuck WinDivert services and flushes the OS DNS cache; clean uninstall removes scheduled tasks, settings, and driver leftovers.
+- **Extensible country packs:** Drop any `.txt` domain list into `lists/countries/` and it appears automatically under `Settings > Sites`.
 
-<div align="center">
-  <img src="docs/assets/how-it-works-en.svg" alt="How SandDPI Works" width="100%">
-</div>
+---
+
+<a id="installation"></a>
+## Installation
+
+### Recommended: Windows Installer (`SandDPI-v2.0.0-setup.exe`)
+
+For everyday use, download and run **`SandDPI-v2.0.0-setup.exe`** from the [Releases](https://github.com/SandL0J/SandDPI/releases/latest) page.
+
+- Avoids running binaries directly from an unextracted ZIP archive.
+- Adds Start Menu shortcuts and an optional Start with Windows task.
+- Registers a clean Windows uninstaller (`--uninstall-cleanup`) that restores network state and removes leftovers.
+
+### Alternative: Portable ZIP (`SandDPI-v2.0.0-win64.zip`)
+
+If you prefer a portable setup, download **`SandDPI-v2.0.0-win64.zip`** from [Releases](https://github.com/SandL0J/SandDPI/releases/latest), extract all files into an empty folder, and run `SandDPI.exe`.
+
+> SHA-256 checksums for the installer, archive, and individual binaries are published in `SHA256SUMS.txt` on the [Releases](https://github.com/SandL0J/SandDPI/releases/latest) page.
 
 ---
 
 <a id="usage"></a>
-## 🚀 Quick Start
+## Usage
 
-1. Download the latest `win64.zip` package from **[Releases](https://github.com/SandL0J/SandDPI/releases/latest)** and extract it to a folder.
-2. Run **`SandDPI.exe`** and accept the UAC prompt.
-3. Choose your Profile, Scope, and DNS, then click **`START ENGINE`** *(or click **`Find Lightest`** to auto-configure)*.
+1. Launch **SandDPI** and approve the UAC administrator prompt.
+2. On first launch, click **`Auto Setup & Connect`**. Within about 10 seconds, SandDPI tests your connection, applies the lightest working configuration, and connects. *(You can also skip and continue with defaults.)*
+3. Use **`Connect`** / **`Disconnect`** on the home screen and choose your scope: **`All sites`** *(default)*, **`Discord & Roblox`**, or **`Custom list`**.
+4. If sites fail to load or your network state gets stuck, open **`Troubleshoot`** for connection diagnostics and DNS speed tests, or click **`Reset Network`** to reset the WinDivert driver and flush the Windows DNS cache.
 
-**Shortcuts:** `Ctrl + Shift + D` toggles the engine globally · `Ctrl + Shift + O` toggles the in-game mini overlay.
+### Optional Features (`Settings > Advanced`)
+
+To keep the main interface uncluttered, optional tools are disabled by default and can be enabled under `Settings > Advanced`:
+
+- **Global shortcuts:** `Ctrl + Shift + D` toggles the connection; `Ctrl + Shift + O` toggles the in-game mini ping overlay.
+- **In-game mini ping overlay:** Click-through latency and server indicator.
+- **Custom bypass techniques and experimental Roblox region filter:** Fine-grained controls for advanced users.
+
+> If your antivirus flags `WinDivert64.sys`, open `Settings > Advanced > Antivirus Exclusion Guide` to add the folder through Windows Security. SandDPI never modifies antivirus settings automatically.
 
 ---
 
 <a id="build"></a>
-## 🛠️ Build from Source
+## Build from Source
 
-This repository contains pure source code only (no `.exe`, `.dll`, or `.sys` binaries). You can compile it using the `.NET Framework 4.x x64` compiler built into Windows 10/11:
+This repository contains pure source code only (no `.exe`, `.dll`, or `.sys` binaries). You can compile it with the `.NET Framework 4.x x64` compiler built into Windows 10/11:
 
 ```cmd
 C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe ^
   /target:winexe /platform:x64 /optimize+ /utf8output ^
   /win32manifest:src\app.manifest /win32icon:src\app.ico ^
-  /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.ServiceProcess.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll ^
+  /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.ServiceProcess.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:System.Runtime.Serialization.dll ^
   /out:SandDPI.exe ^
-  src\Program.cs src\AppIcon.cs src\AutoUpdater.cs src\CountryPacks.cs src\IspPresets.cs src\Localization.cs src\RegionBlocker.cs src\NativeWinDivert.cs src\DpiEngine.cs src\NetworkTools.cs src\MainForm.cs
+  src\*.cs
 ```
 
-To run your self-compiled `SandDPI.exe`, place `x64\WinDivert.dll` and `x64\WinDivert64.sys` from the official open-source [WinDivert 2.2.2](https://github.com/basil00/WinDivert/releases/tag/v2.2.2) release next to it. SHA-256 checksums for every release are published in `SHA256SUMS.txt` on the [Releases](https://github.com/SandL0J/SandDPI/releases/latest) page.
+To run your self-compiled `SandDPI.exe`, place `x64\WinDivert.dll` and `x64\WinDivert64.sys` from the official open-source [WinDivert 2.2.2](https://github.com/basil00/WinDivert/releases/tag/v2.2.2) release next to the executable.
 
 ---
 
-<div align="center">
-  <sub>Open-source software licensed under <a href="LICENSE">GPL-3.0</a>. Network driver license is included in the <a href="licenses/LICENSE-windivert.txt"><code>licenses/</code></a> folder (WinDivert 2.2).</sub>
-</div>
+## License
+
+SandDPI is open-source software licensed under [GPL-3.0](LICENSE).
+Third-party driver notices (**WinDivert 2.2.2**, LGPL-3.0 / GPL-2.0) are included in [licenses/THIRD-PARTY-NOTICES.txt](licenses/THIRD-PARTY-NOTICES.txt) and [licenses/LICENSE-windivert.txt](licenses/LICENSE-windivert.txt).

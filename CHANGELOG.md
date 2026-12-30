@@ -1,7 +1,28 @@
 # Değişiklik Günlüğü (Changelog)
 
 **SandDPI** projesindeki tüm önemli sürüm değişiklikleri bu dosyada kayıt altına alınır.
-Yeni sürümler [GitHub Releases](https://github.com/SandL0J/SandDPI/releases) üzerinden yayımlanır ve uygulama içi **Tek Tık Güncelleyici** ile doğrudan indirilebilir.
+Yeni sürümler [GitHub Releases](https://github.com/SandL0J/SandDPI/releases) üzerinden yayımlanır ve uygulama içi güncelleyici ile doğrudan indirilebilir.
+
+---
+
+## [2.0.0] — 2026-12-25
+
+### Arayüz ve Deneyim
+- **Yeni sade ana pencere (`440×520`):** Sabit boyutlu, görsel karmaşadan arındırılmış ana ekran, ayrı **Ayarlar** (`Genel`, `Bağlantı`, `Siteler`, `Gelişmiş`) ve **Sorun Gider** (`Bağlantı Kontrolü`, `DNS Hız Testi`, `Canlı Günlük`) pencereleri ile düz geometrik vektör uygulama simgesi.
+- **Tek tıkla ilk kurulum:** İlk açılışta yaklaşık 10 saniyelik **`Otomatik Kur ve Bağlan`** akışı, birleşik **`Bağlan` / `Bağlantıyı Kes`** eylemleri ve varsayılan **`Tüm siteler`** kapsamı (`Discord ve Roblox` ve `Özel liste` seçenekleriyle).
+- **Sıfır arayüz donması:** Motor başlatma/durdurma, zamanlanmış görev (`schtasks`), ağ kontrolleri ve ping sorguları UI iş parçacığından ayrıldı; `WS_EX_COMPOSITED` kaldırıldı; genel kısayollar (`Ctrl+Shift+D` / `O`) ve mini ping çubuğu `Ayarlar > Gelişmiş` altına isteğe bağlı taşındı.
+
+### Motor ve Ağ Düzeltmeleri
+- **P0 kararlılık düzeltmeleri:** Beklenmedik `PacketLoop` çıkışında WinDivert tutamacının güvenli kapatılması ve hata bildirimi; DoH eşzamanlı istek sınırının 64'e yükseltilmesi ve başarısızlıkta sessiz düşürme yerine anında UDP/SERVFAIL geri dönüşü; captive portal ve özel/VPN DNS muafiyetleri; IPv6 UDP/53 sessiz düşürme takılması yerine anında yanıt üretimi; standart profillerde yanlış pozitif üreten pasif DPI HTTP 302 engellemesinin varsayılan olarak kapatılması; oyunları etkilememek için süreç önceliğinin `Normal` tutulması.
+- **Gerçek dünya DPI iyileştirmeleri:** Post-Quantum TLS 1.3 (parçalanmış ClientHello) bağlantılarında `Özel liste` modunda fail-open güvenliği; Türkiye CDN düğümlerine göre sıkılaştırılmış Auto-TTL sınırları; `Superonline` için `datanoack` destekli sahte paket iyileştirmesi ve AdGuard DoH varsayılanı; genişletilmiş Discord RTC UDP port aralığı (`>= 19294`); yeni **Vodafone Fiber / Net** ISS hazır ayarı; genişletilmiş banka, e-Devlet ve anti-cheat muafiyet listesi.
+- **≤12 saniyelik 3 aşamalı Otomatik Ayar (Auto-Tuner):** Faz 0 çevrimdışı / captive portal / engelsiz erişim kontrolü, Faz 1 paralel UDP-53 / Port 5353 / DoH DNS yönlendirme tespiti, Faz 2 kullanıcı kapsamını değiştirmeden 4 kademeli hızlı tarama ve `<200 ms` iptal tepkisi.
+
+### Kurulum, Kurtarma ve Güvenilirlik
+- **Inno Setup kurucusu (`SandDPI-v2.0.0-setup.exe`):** ZIP çıkarma hatalarını önleyen resmi Windows kurucusu, Başlat Menüsü kısayolları ve `--uninstall-cleanup` destekli temiz Windows kaldırma.
+- **Birleşik `ResetNetworkState` (`Ağı Sıfırla` & `Temiz Kaldırma`):** Takılı WinDivert sürücülerini durdurur, Windows DNS önbelleğini temizler, eski sistem kayıt değişikliklerini geri alır ve tam kaldırmada zamanlanmış görev ile uygulama verilerini temizler.
+- **CGNAT uyumlu AutoUpdater:** GitHub API hız sınırına takılmamak için önce `releases/latest` yönlendirmesini okur, `DataContractJsonSerializer` ile güvenli ayrıştırma yapar, sürücü/liste dosyalarını güncelleyip `.old` yedekleriyle güvenli geri alma sağlar.
+- **Gizlilik güçlendirmeli destek raporları:** Özel DoH URL belirteçleri (NextDNS, ControlD vb.) ve `[TLS-SNI]` ziyaret edilen alan adları destek raporu dışa aktarımında otomatik maskelenir.
+- **Çakışma ve liste düzeltmeleri:** `ServiceController.GetDevices()` ile takılı sürücü ve aktif VPN tüneli tespiti; `CountryPacks` içinde satır içi `#` yorum temizleme ve yineleme giderme.
 
 ---
 
@@ -32,14 +53,14 @@ Yeni sürümler [GitHub Releases](https://github.com/SandL0J/SandDPI/releases) �
 ---
 
 <!-- Yeni sürüm eklerken aşağıdaki şablonu en üste kopyalayın:
-## [vX.Y.Z] — YYYY-AA-GG
+## [X.Y.Z] — YYYY-AA-GG
 
-### ✨ Yeni Özellikler
+### Yeni Özellikler
 - ...
 
-### 🔧 İyileştirmeler
+### İyileştirmeler
 - ...
 
-### 🐛 Hata Düzeltmeleri
+### Hata Düzeltmeleri
 - ...
 -->

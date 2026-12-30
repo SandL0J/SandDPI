@@ -1,89 +1,92 @@
-<div align="center">
-
 <p align="right">
-  <strong>🇹🇷 Türkçe</strong> &nbsp;|&nbsp; <a href="README.en.md">🇬🇧 English</a>
+  <strong>Türkçe</strong> &nbsp;|&nbsp; <a href="README.en.md">English</a>
 </p>
 
-<a href="https://github.com/SandL0J/SandDPI/releases/latest">
-  <img src="docs/assets/banner.svg" alt="SandDPI" width="100%">
-</a>
+# SandDPI
 
-<br><br>
+Windows 10/11 (x64) için açık kaynaklı, VPN gerektirmeyen DPI ve DNS bağlantı aracı.
 
-<p>
-  <a href="https://github.com/SandL0J/SandDPI/releases/latest">
-    <img src="https://img.shields.io/github/v/release/SandL0J/SandDPI?style=for-the-badge&logo=github&label=S%C3%BCr%C3%BCm&color=10B981&labelColor=0D1520" alt="Son Sürüm">
-  </a>
-  <a href="https://github.com/SandL0J/SandDPI/releases">
-    <img src="https://img.shields.io/github/downloads/SandL0J/SandDPI/total?style=for-the-badge&logo=windows&label=%C4%B0ndirme&color=3B82F6&labelColor=0D1520" alt="Toplam İndirme">
-  </a>
-  <a href="https://github.com/SandL0J/SandDPI/actions/workflows/release.yml">
-    <img src="https://img.shields.io/github/actions/workflow/status/SandL0J/SandDPI/release.yml?style=for-the-badge&logo=githubactions&label=Derleme&labelColor=0D1520" alt="Derleme Durumu">
-  </a>
-  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0EA5E9?style=for-the-badge&logo=windows11&labelColor=0D1520" alt="Windows 10/11 x64">
-  <img src="https://img.shields.io/badge/Dil-TR%20%2F%20EN-8B5CF6?style=for-the-badge&labelColor=0D1520" alt="TR / EN">
-</p>
+[![Son Sürüm](https://img.shields.io/github/v/release/SandL0J/SandDPI?style=flat-square&label=S%C3%BCr%C3%BCm&color=10B981)](https://github.com/SandL0J/SandDPI/releases/latest)
+[![Derleme](https://img.shields.io/github/actions/workflow/status/SandL0J/SandDPI/release.yml?style=flat-square&label=Derleme)](https://github.com/SandL0J/SandDPI/actions/workflows/release.yml)
+![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-475569?style=flat-square)
+[![Lisans](https://img.shields.io/badge/Lisans-GPL--3.0-475569?style=flat-square)](LICENSE)
 
-<p>
-  <a href="https://github.com/SandL0J/SandDPI/releases/latest"><strong>⬇️ Son Sürümü İndir (Releases)</strong></a>
-  &nbsp;·&nbsp;
-  <a href="#nedir">Ne İşe Yarar?</a>
-  &nbsp;·&nbsp;
-  <a href="#kurulum">Kurulum</a>
-  &nbsp;·&nbsp;
-  <a href="#derleme">Kaynak Koddan Derle</a>
-</p>
-
-</div>
+[Son Sürümü İndir](https://github.com/SandL0J/SandDPI/releases/latest) · [Kurulum](#kurulum) · [Kullanım](#kullanim) · [Kaynak Koddan Derleme](#derleme) · [Değişiklik Günlüğü](CHANGELOG.md)
 
 ---
 
 <a id="nedir"></a>
-## 💡 SandDPI Nedir, Ne İşe Yarar?
+## Nedir?
 
-**SandDPI**, internet kısıtlamalarını ve DPI (Derin Paket İnceleme) filtrelerini **VPN kullanmadan**, **hız/ping kaybı yaşamadan** ve karmaşık `.cmd` / `.bat` betikleriyle uğraşmadan aşmak için geliştirilmiş ücretsiz, açık kaynaklı bir Windows aracıdır.
+**SandDPI**, internet servis sağlayıcılarının uyguladığı DPI (Derin Paket İnceleme) ve DNS kısıtlamalarını VPN kullanmadan aşmak için geliştirilmiş, süreç içi WinDivert 2.2 tabanlı yerel bir Windows uygulamasıdır. Harici `.cmd` veya `.bat` betikleriyle uğraşmadan tek bir sade pencereden yönetilir.
 
-- **VPN değildir:** İnternet hızını düşürmez, IP adresini değiştirmez, indirme/oyun pingine ek yük bindirmez.
-- **Profil + Kapsam + DNS özgürlüğü:** Bypass gücünü (*Hafif & Hızlı, Akıllı Dengeli, Klasik, Tam Güç veya 18 teknikli Özel Profil*), hangi sitelere uygulanacağını (*Sadece Roblox, Sadece Discord, Roblox + Discord, Ülke Paketleri, Özel Liste veya Tüm Trafik*) ve DNS/DoH ayarını birbirinden bağımsız seçebilirsin.
-- **Banka, e-Devlet & Anti-Cheat muafiyeti:** `lists/exclude_whitelist.txt` sayesinde bankalar, `turkiye.gov.tr` ve oyun koruma sistemleri (Valorant, EasyAC, BattlEye, Steam vb.) dokunulmadan geçirilir.
-- **Tek tıkla en hafif ayar & otomatik güncelleme:** Hattında çalışan en hafif ayarı kendi bulur, hazır ISS profilleri sunar, Avrupa sunucusu bölge kilidi içerir ve yeni sürümleri uygulama içinden tek tıkla günceller.
-- **Genişletilebilir ülke paketleri:** `lists/countries/` klasörüne eklenen yeni ülke listeleri kod değiştirmeden arayüzde otomatik görünür.
-
-<div align="center">
-  <img src="docs/assets/how-it-works.svg" alt="SandDPI Nasıl Çalışır?" width="100%">
-</div>
+- **VPN değildir:** Trafiği uzak sunuculardan geçirmez, IP adresinizi değiştirmez ve indirme/oyun gecikmesine ekstra tünel yükü eklemez.
+- **Hızlı ilk kurulum (~10 saniye):** 3 aşamalı otomatik ayar, ağ erişimini ve DNS yönlendirmesini kontrol edip hattınızda çalışan en hafif yöntemi otomatik seçer.
+- **Güvenli varsayılan muafiyet:** Varsayılan kapsam **Tüm siteler** olarak gelir; `lists/exclude_whitelist.txt` sayesinde bankalar, e-Devlet servisleri ve anti-cheat/oyun istemcileri (Valorant, EasyAC, BattlEye, Steam, Epic vb.) müdahale dışı bırakılır.
+- **Hazır ISS profilleri ve şifreli DNS (DoH):** Superonline Fiber, Türk Telekom, Vodafone Fiber / Net, TurkNet ve Kablonet için hazır ayarların yanında Cloudflare, AdGuard, Google ve OpenDNS destekli şifreli DoH veya Port 5353 DNS seçenekleri sunar.
+- **Ağı Sıfırla ve temiz kaldırma:** Tek tıkla WinDivert sürücüsünü ve Windows DNS önbelleğini sıfırlayan kurtarma aracı ile sistemde kalıntı bırakmayan temiz kaldırma desteği içerir.
+- **Genişletilebilir ülke listeleri:** `lists/countries/` klasörüne eklenen `.txt` alan adı listeleri `Ayarlar > Siteler` altında otomatik görünür.
 
 ---
 
 <a id="kurulum"></a>
-## 🚀 Nasıl Kullanılır?
+## Kurulum
 
-1. **[Releases](https://github.com/SandL0J/SandDPI/releases/latest)** sayfasından en güncel `win64.zip` arşivini indirip boş bir klasöre çıkar.
-2. **`SandDPI.exe`** dosyasına çift tıkla ve yönetici (UAC) iznini onayla.
-3. Profil, Kapsam ve DNS seçimini yapıp **`MOTORU BAŞLAT`** tuşuna bas *(veya **`En Hafif Ayarı Bul`** ile otomatik buldur)*.
+### Önerilen: Windows Kurucusu (`SandDPI-v2.0.0-setup.exe`)
 
-**Kısayollar:** `Ctrl + Shift + D` motoru her yerden açıp kapatır · `Ctrl + Shift + O` oyun içi mini ping çubuğunu açıp kapatır.
+Günlük kullanım için [Releases](https://github.com/SandL0J/SandDPI/releases/latest) sayfasından **`SandDPI-v2.0.0-setup.exe`** kurucusunu indirip çalıştırın.
+
+- ZIP içinden yanlış çalıştırma sorunlarını ortadan kaldırır.
+- Başlat Menüsü kısayolu ve isteğe bağlı Windows ile otomatik başlatma görevi ekler.
+- Windows Ayarlar / Program Kaldır üzerinden sürücü ve görev kalıntılarını temizleyen düzgün bir kaldırma (`--uninstall-cleanup`) sunar.
+
+### Alternatif: Taşınabilir ZIP (`SandDPI-v2.0.0-win64.zip`)
+
+Kurulumsuz kullanmak isterseniz [Releases](https://github.com/SandL0J/SandDPI/releases/latest) sayfasından **`SandDPI-v2.0.0-win64.zip`** arşivini indirin, tüm dosyaları boş bir klasöre çıkarın ve `SandDPI.exe` dosyasını çalıştırın.
+
+> Her sürümün SHA-256 doğrulama özetleri [Releases](https://github.com/SandL0J/SandDPI/releases/latest) sayfasındaki `SHA256SUMS.txt` dosyasında yayımlanır.
+
+---
+
+<a id="kullanim"></a>
+## Kullanım
+
+1. **SandDPI** uygulamasını açın ve yönetici (UAC) iznini onaylayın.
+2. İlk açılışta **`Otomatik Kur ve Bağlan`** düğmesine tıklayın. Yaklaşık 10 saniye içinde hattınız için çalışan en hafif ayar seçilir ve bağlantı açılır. *(İsterseniz bu adımı atlayıp varsayılan ayarlarla devam edebilirsiniz.)*
+3. Ana ekranda **`Bağlan`** / **`Bağlantıyı Kes`** düğmesiyle bağlantıyı yönetin. Kapsam seçicisinden **`Tüm siteler`** *(varsayılan)*, **`Discord ve Roblox`** veya **`Özel liste`** arasında geçiş yapabilirsiniz.
+4. Erişim veya DNS sorunu yaşarsanız alt çubuktaki **`Sorun Gider`** penceresinden bağlantı kontrolü ve DNS hız testi çalıştırabilir, ya da **`Ağı Sıfırla`** ile WinDivert sürücüsünü ve DNS önbelleğini sıfırlayabilirsiniz.
+
+### İsteğe Bağlı Araçlar (`Ayarlar > Gelişmiş`)
+
+Günlük ekranı sade tutmak için aşağıdaki özellikler varsayılan olarak kapalı gelir ve `Ayarlar > Gelişmiş` altından isteğe bağlı olarak açılabilir:
+
+- **Genel kısayollar:** `Ctrl + Shift + D` bağlantıyı açıp kapatır; `Ctrl + Shift + O` oyun içi mini ping çubuğunu açıp kapatır.
+- **Oyun içi mini ping çubuğu:** Tıklama geçiren küçük gecikme ve sunucu göstergesi.
+- **Özel bypass teknikleri ve deneysel Roblox bölge engelleyici:** Manuel ince ayar yapmak isteyen kullanıcılar için ek denetimler.
+
+> Antivirüs yazılımı `WinDivert64.sys` için yanlış uyarı verirse `Ayarlar > Gelişmiş > Antivirüs İstisna Rehberi` ekranındaki adımları izleyebilirsiniz. SandDPI antivirüs ayarlarınıza kendi başına müdahale etmez.
 
 ---
 
 <a id="derleme"></a>
-## 🛠️ Kaynak Koddan Derleme
+## Kaynak Koddan Derleme
 
-Bu depo tamamen saf açık kaynak kod içerir (`.exe`, `.dll`, `.sys` barındırmaz). Windows 10/11 ile yerleşik gelen `.NET Framework 4.x x64` derleyicisiyle ekstra araç kurmadan derleyebilirsin:
+Bu depo yalnızca kaynak kod içerir (`.exe`, `.dll` veya `.sys` ikili dosyaları barındırmaz). Windows 10/11 ile yerleşik gelen `.NET Framework 4.x x64` derleyicisiyle ek araç kurmadan derleyebilirsiniz:
 
 ```cmd
 C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe ^
   /target:winexe /platform:x64 /optimize+ /utf8output ^
   /win32manifest:src\app.manifest /win32icon:src\app.ico ^
-  /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.ServiceProcess.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll ^
+  /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.ServiceProcess.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:System.Runtime.Serialization.dll ^
   /out:SandDPI.exe ^
-  src\Program.cs src\AppIcon.cs src\AutoUpdater.cs src\CountryPacks.cs src\IspPresets.cs src\Localization.cs src\RegionBlocker.cs src\NativeWinDivert.cs src\DpiEngine.cs src\NetworkTools.cs src\MainForm.cs
+  src\*.cs
 ```
 
-Kendi derlediğin `SandDPI.exe`'yi çalıştırmak için resmi açık kaynak [WinDivert 2.2.2](https://github.com/basil00/WinDivert/releases/tag/v2.2.2) arşivinden `x64\WinDivert.dll` ve `x64\WinDivert64.sys` dosyalarını yanına koyman yeterlidir. Her sürümün SHA-256 doğrulama özetleri [Releases](https://github.com/SandL0J/SandDPI/releases/latest) sayfasındaki `SHA256SUMS.txt` dosyasında yer alır.
+Kendi derlediğiniz `SandDPI.exe` dosyasını çalıştırmak için resmi açık kaynak [WinDivert 2.2.2](https://github.com/basil00/WinDivert/releases/tag/v2.2.2) arşivinden `x64\WinDivert.dll` ve `x64\WinDivert64.sys` dosyalarını `SandDPI.exe` yanına yerleştirmeniz yeterlidir.
 
 ---
 
-<div align="center">
-  <sub><a href="LICENSE">GPL-3.0</a> lisansı ile ücretsiz ve açık kaynak olarak geliştirilmektedir. Ağ sürücüsü lisansı <a href="licenses/LICENSE-windivert.txt"><code>licenses/</code></a> klasöründe yer alır (WinDivert 2.2).</sub>
-</div>
+## Lisans
+
+SandDPI, [GPL-3.0](LICENSE) lisansı altında açık kaynak olarak geliştirilmektedir.
+Üçüncü parti ağ sürücüsü (**WinDivert 2.2.2**, LGPL-3.0 / GPL-2.0) bildirimleri [licenses/THIRD-PARTY-NOTICES.txt](licenses/THIRD-PARTY-NOTICES.txt) ve [licenses/LICENSE-windivert.txt](licenses/LICENSE-windivert.txt) dosyalarında yer alır.

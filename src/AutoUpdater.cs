@@ -28,10 +28,13 @@ namespace SandDPI
         private const string TargetExeFileName = "SandDPI.exe";
         private const string UpdaterUserAgent = "SandDPI-Updater/" + NetworkTools.CurrentVersion;
         private const long MaxDownloadBytes = 150L * 1024L * 1024L;
-        private const int HttpTimeoutMs = 30000;
+        private const int HttpTimeoutMs = 15000;
+        private const int MaxTotalDownloadMs = 120000;
+        private const int StallTimeoutMs = 15000;
         private const int MaxZipEntries = 512;
         private const long MaxExtractedBytes = 200L * 1024L * 1024L;
-        private static readonly char[] UnsafeCmdChars = new char[] { '"', '\r', '\n', '&', '^', '!', '%', '|', '<', '>', '(', ')' };
+        // Parentheses are safe inside double-quoted SET/COPY/MOVE paths (required for "Program Files (x86)")
+        private static readonly char[] UnsafeCmdChars = new char[] { '"', '\r', '\n', '&', '^', '!', '%', '|', '<', '>' };
         private static readonly Regex VersionInUrlRegex = new Regex(@"v?(\d+\.\d+(?:\.\d+)*)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         public static Task<UpdateDownloadResult> DownloadAndStageUpdateAsync(
@@ -94,13 +97,23 @@ namespace SandDPI
 
             string stagedListsDir = Path.Combine(fullStagingDir, "lists");
             string targetListsDir = Path.Combine(targetDir, "lists");
+            string stagedLicensesDir = Path.Combine(fullStagingDir, "licenses");
+            string targetLicensesDir = Path.Combine(targetDir, "licenses");
+            string stagedWdDll = Path.Combine(fullStagingDir, "WinDivert.dll");
+            string targetWdDll = Path.Combine(targetDir, "WinDivert.dll");
+            string stagedWdSys = Path.Combine(fullStagingDir, "WinDivert64.sys");
+            string targetWdSys = Path.Combine(targetDir, "WinDivert64.sys");
+            string stagedLicense = Path.Combine(fullStagingDir, "LICENSE");
+            string targetLicense = Path.Combine(targetDir, "LICENSE");
 
             if (HasUnsafeCmdChars(fullStagingDir) ||
                 HasUnsafeCmdChars(fullCurrentExe) ||
                 HasUnsafeCmdChars(targetDir) ||
                 HasUnsafeCmdChars(stagedExePath) ||
                 HasUnsafeCmdChars(stagedListsDir) ||
-                HasUnsafeCmdChars(targetListsDir))
+                HasUnsafeCmdChars(targetListsDir) ||
+                HasUnsafeCmdChars(stagedLicensesDir) ||
+                HasUnsafeCmdChars(targetLicensesDir))
             {
                 error = "Uygulama yolunda desteklenmeyen karakter bulunuyor.";
                 return false;
@@ -114,14 +127,16 @@ namespace SandDPI
             }
             catch (Exception ex)
             {
+                ErrorLogger.Error("AutoUpdater", "Güvenli güncelleme betiği klasörü oluşturulamadı", ex);
                 error = "Güvenli geçici güncelleme klasörü oluşturulamadı: " + ex.Message;
                 return false;
             }
             string scriptPath = Path.Combine(
                 scriptDir,
                 "sanddpi_update_" + Guid.NewGuid().ToString("N") + ".cmd");
+            string tasklistTmpPath = Path.Combine(scriptDir, "pidcheck.tmp");
 
-            if (HasUnsafeCmdChars(scriptDir) || HasUnsafeCmdChars(scriptPath))
+            if (HasUnsafeCmdChars(scriptDir) || HasUnsafeCmdChars(scriptPath) || HasUnsafeCmdChars(tasklistTmpPath))
             {
                 TryDeleteDirectory(scriptDir);
                 error = "Geçici güncelleme yolunda desteklenmeyen karakter bulunuyor.";
@@ -136,36 +151,92 @@ namespace SandDPI
             sb.AppendLine("set \"STAGING_DIR=" + EscapeCmdPercent(fullStagingDir) + "\"");
             sb.AppendLine("set \"STAGED_EXE=" + EscapeCmdPercent(stagedExePath) + "\"");
             sb.AppendLine("set \"STAGED_LISTS=" + EscapeCmdPercent(stagedListsDir) + "\"");
+            sb.AppendLine("set \"STAGED_LICENSES=" + EscapeCmdPercent(stagedLicensesDir) + "\"");
+            sb.AppendLine("set \"STAGED_WD_DLL=" + EscapeCmdPercent(stagedWdDll) + "\"");
+            sb.AppendLine("set \"STAGED_WD_SYS=" + EscapeCmdPercent(stagedWdSys) + "\"");
+            sb.AppendLine("set \"STAGED_LICENSE=" + EscapeCmdPercent(stagedLicense) + "\"");
             sb.AppendLine("set \"TARGET_DIR=" + EscapeCmdPercent(targetDir) + "\"");
             sb.AppendLine("set \"TARGET_EXE=" + EscapeCmdPercent(fullCurrentExe) + "\"");
             sb.AppendLine("set \"TARGET_LISTS=" + EscapeCmdPercent(targetListsDir) + "\"");
+            sb.AppendLine("set \"TARGET_LICENSES=" + EscapeCmdPercent(targetLicensesDir) + "\"");
+            sb.AppendLine("set \"TARGET_WD_DLL=" + EscapeCmdPercent(targetWdDll) + "\"");
+            sb.AppendLine("set \"TARGET_WD_DLL_OLD=" + EscapeCmdPercent(targetWdDll + ".old") + "\"");
+            sb.AppendLine("set \"TARGET_WD_SYS=" + EscapeCmdPercent(targetWdSys) + "\"");
+            sb.AppendLine("set \"TARGET_WD_SYS_OLD=" + EscapeCmdPercent(targetWdSys + ".old") + "\"");
+            sb.AppendLine("set \"TARGET_LICENSE=" + EscapeCmdPercent(targetLicense) + "\"");
+            sb.AppendLine("set \"TARGET_EXE_OLD=" + EscapeCmdPercent(fullCurrentExe + ".old") + "\"");
+            sb.AppendLine("set \"STAGED_COUNTRIES=" + EscapeCmdPercent(Path.Combine(stagedListsDir, "countries")) + "\"");
+            sb.AppendLine("set \"TARGET_COUNTRIES=" + EscapeCmdPercent(Path.Combine(targetListsDir, "countries")) + "\"");
+            sb.AppendLine("set \"TEMP_TL=" + EscapeCmdPercent(tasklistTmpPath) + "\"");
+            sb.AppendLine("\"%SystemRoot%\\System32\\ping.exe\" 127.0.0.1 -n 2 >nul");
             sb.AppendLine("set /a RETRIES=0");
             sb.AppendLine(":wait_exit");
-            sb.AppendLine("tasklist /FI \"PID eq %PID%\" /FO CSV /NH 2>nul | findstr /C:\",\\\"%PID%\\\",\" >nul");
+            sb.AppendLine("\"%SystemRoot%\\System32\\tasklist.exe\" /FI \"PID eq %PID%\" /FO CSV /NH >\"%TEMP_TL%\" 2>nul");
+            sb.AppendLine("if errorlevel 1 goto tasklist_fallback");
+            sb.AppendLine("\"%SystemRoot%\\System32\\findstr.exe\" /C:\",\\\"%PID%\\\",\" \"%TEMP_TL%\" >nul 2>&1");
             sb.AppendLine("if errorlevel 1 goto exited");
             sb.AppendLine("set /a RETRIES+=1");
             sb.AppendLine("if %RETRIES% GEQ 60 goto exited");
-            sb.AppendLine("ping 127.0.0.1 -n 2 >nul");
+            sb.AppendLine("\"%SystemRoot%\\System32\\ping.exe\" 127.0.0.1 -n 2 >nul");
             sb.AppendLine("goto wait_exit");
+            sb.AppendLine(":tasklist_fallback");
+            sb.AppendLine("\"%SystemRoot%\\System32\\ping.exe\" 127.0.0.1 -n 5 >nul");
             sb.AppendLine(":exited");
-            sb.AppendLine("ping 127.0.0.1 -n 2 >nul");
+            sb.AppendLine("if exist \"%TEMP_TL%\" del /F /Q \"%TEMP_TL%\" >nul 2>&1");
+            sb.AppendLine("\"%SystemRoot%\\System32\\ping.exe\" 127.0.0.1 -n 2 >nul");
+            sb.AppendLine("\"%SystemRoot%\\System32\\sc.exe\" stop WinDivert >nul 2>&1");
+            sb.AppendLine("\"%SystemRoot%\\System32\\sc.exe\" stop WinDivert14 >nul 2>&1");
+            sb.AppendLine("\"%SystemRoot%\\System32\\ping.exe\" 127.0.0.1 -n 2 >nul");
             sb.AppendLine("set /a COPY_TRY=0");
             sb.AppendLine(":copy_exe");
+            sb.AppendLine("if exist \"%TARGET_EXE_OLD%\" del /F /Q \"%TARGET_EXE_OLD%\" >nul 2>&1");
+            sb.AppendLine("move /Y \"%TARGET_EXE%\" \"%TARGET_EXE_OLD%\" >nul 2>&1");
             sb.AppendLine("copy /Y \"%STAGED_EXE%\" \"%TARGET_EXE%\" >nul 2>&1");
             sb.AppendLine("if not errorlevel 1 goto copy_ok");
+            sb.AppendLine("if exist \"%TARGET_EXE_OLD%\" move /Y \"%TARGET_EXE_OLD%\" \"%TARGET_EXE%\" >nul 2>&1");
             sb.AppendLine("set /a COPY_TRY+=1");
             sb.AppendLine("if %COPY_TRY% GEQ 10 goto copy_failed");
-            sb.AppendLine("ping 127.0.0.1 -n 2 >nul");
+            sb.AppendLine("\"%SystemRoot%\\System32\\ping.exe\" 127.0.0.1 -n 2 >nul");
             sb.AppendLine("goto copy_exe");
             sb.AppendLine(":copy_failed");
-            sb.AppendLine("start \"\" /D \"%TARGET_DIR%\" \"%TARGET_EXE%\"");
+            sb.AppendLine("start \"\" /D \"%TARGET_DIR%\" \"%TARGET_EXE%\" --updated");
             sb.AppendLine("goto cleanup");
             sb.AppendLine(":copy_ok");
-            sb.AppendLine("if not exist \"%STAGED_LISTS%\\*.txt\" goto start_app");
+            // Keep %TARGET_EXE_OLD% on disk until the newly launched SandDPI removes it in RunStartupHealthCleanup
+            sb.AppendLine("if not exist \"%STAGED_WD_DLL%\" goto copy_wd_sys");
+            sb.AppendLine("if exist \"%TARGET_WD_DLL_OLD%\" del /F /Q \"%TARGET_WD_DLL_OLD%\" >nul 2>&1");
+            sb.AppendLine("if exist \"%TARGET_WD_DLL%\" move /Y \"%TARGET_WD_DLL%\" \"%TARGET_WD_DLL_OLD%\" >nul 2>&1");
+            sb.AppendLine("copy /Y \"%STAGED_WD_DLL%\" \"%TARGET_WD_DLL%\" >nul 2>&1");
+            sb.AppendLine("if errorlevel 1 if exist \"%TARGET_WD_DLL_OLD%\" move /Y \"%TARGET_WD_DLL_OLD%\" \"%TARGET_WD_DLL%\" >nul 2>&1");
+            sb.AppendLine(":copy_wd_sys");
+            sb.AppendLine("if not exist \"%STAGED_WD_SYS%\" goto copy_license");
+            sb.AppendLine("set /a SYS_TRY=0");
+            sb.AppendLine(":copy_wd_sys_loop");
+            sb.AppendLine("\"%SystemRoot%\\System32\\sc.exe\" stop WinDivert >nul 2>&1");
+            sb.AppendLine("if exist \"%TARGET_WD_SYS_OLD%\" del /F /Q \"%TARGET_WD_SYS_OLD%\" >nul 2>&1");
+            sb.AppendLine("if exist \"%TARGET_WD_SYS%\" move /Y \"%TARGET_WD_SYS%\" \"%TARGET_WD_SYS_OLD%\" >nul 2>&1");
+            sb.AppendLine("copy /Y \"%STAGED_WD_SYS%\" \"%TARGET_WD_SYS%\" >nul 2>&1");
+            sb.AppendLine("if not errorlevel 1 goto copy_license");
+            sb.AppendLine("if exist \"%TARGET_WD_SYS_OLD%\" move /Y \"%TARGET_WD_SYS_OLD%\" \"%TARGET_WD_SYS%\" >nul 2>&1");
+            sb.AppendLine("set /a SYS_TRY+=1");
+            sb.AppendLine("if %SYS_TRY% GEQ 5 goto copy_license");
+            sb.AppendLine("\"%SystemRoot%\\System32\\ping.exe\" 127.0.0.1 -n 2 >nul");
+            sb.AppendLine("goto copy_wd_sys_loop");
+            sb.AppendLine(":copy_license");
+            sb.AppendLine("if exist \"%STAGED_LICENSE%\" copy /Y \"%STAGED_LICENSE%\" \"%TARGET_LICENSE%\" >nul 2>&1");
+            sb.AppendLine("if not exist \"%STAGED_LICENSES%\\*.txt\" goto copy_lists");
+            sb.AppendLine("if not exist \"%TARGET_LICENSES%\" mkdir \"%TARGET_LICENSES%\" >nul 2>&1");
+            sb.AppendLine("for %%f in (\"%STAGED_LICENSES%\\*.txt\") do copy /Y \"%%~ff\" \"%TARGET_LICENSES%\\%%~nxf\" >nul 2>&1");
+            sb.AppendLine(":copy_lists");
+            sb.AppendLine("if not exist \"%STAGED_LISTS%\\*.txt\" goto copy_countries");
             sb.AppendLine("if not exist \"%TARGET_LISTS%\" mkdir \"%TARGET_LISTS%\" >nul 2>&1");
-            sb.AppendLine("for %%f in (\"%STAGED_LISTS%\\*.txt\") do if not exist \"%TARGET_LISTS%\\%%~nxf\" copy /Y \"%%~ff\" \"%TARGET_LISTS%\\%%~nxf\" >nul 2>&1");
+            sb.AppendLine("for %%f in (\"%STAGED_LISTS%\\*.txt\") do if /I not \"%%~nxf\"==\"user_custom.txt\" copy /Y \"%%~ff\" \"%TARGET_LISTS%\\%%~nxf\" >nul 2>&1");
+            sb.AppendLine(":copy_countries");
+            sb.AppendLine("if not exist \"%STAGED_COUNTRIES%\\*.txt\" goto start_app");
+            sb.AppendLine("if not exist \"%TARGET_COUNTRIES%\" mkdir \"%TARGET_COUNTRIES%\" >nul 2>&1");
+            sb.AppendLine("for %%f in (\"%STAGED_COUNTRIES%\\*.txt\") do copy /Y \"%%~ff\" \"%TARGET_COUNTRIES%\\%%~nxf\" >nul 2>&1");
             sb.AppendLine(":start_app");
-            sb.AppendLine("start \"\" /D \"%TARGET_DIR%\" \"%TARGET_EXE%\"");
+            sb.AppendLine("start \"\" /D \"%TARGET_DIR%\" \"%TARGET_EXE%\" --updated");
             sb.AppendLine(":cleanup");
             sb.AppendLine("rmdir /S /Q \"%STAGING_DIR%\" >nul 2>&1");
             sb.AppendLine("del /F /Q \"%~f0\" >nul 2>&1 & rmdir /Q \"" + EscapeCmdPercent(scriptDir) + "\" >nul 2>&1");
@@ -206,6 +277,7 @@ namespace SandDPI
             }
             catch (Exception ex)
             {
+                ErrorLogger.Error("AutoUpdater", "Güncelleme betiği başlatılamadı", ex);
                 TryDeleteDirectory(scriptDir);
                 error = "Güncelleme başlatılamadı: " + ex.Message;
                 return false;
@@ -282,6 +354,7 @@ namespace SandDPI
             }
             catch (Exception ex)
             {
+                ErrorLogger.Error("AutoUpdater", "Güncelleme indirilemedi veya hazırlanamadı", ex);
                 TryDeleteDirectory(stagingDir);
                 result.Success = false;
                 result.Message = "Güncelleme indirilemedi: " + ex.Message;
@@ -437,11 +510,17 @@ namespace SandDPI
         {
             try
             {
-                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
             }
             catch
             {
-                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
+            }
+            try
+            {
+                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)12288;
+            }
+            catch
+            {
             }
         }
 
@@ -449,9 +528,15 @@ namespace SandDPI
         {
             Uri currentUri = uri;
             const int maxRedirects = 10;
+            Stopwatch totalSw = Stopwatch.StartNew();
 
             for (int redirectCount = 0; redirectCount <= maxRedirects; redirectCount++)
             {
+                if (totalSw.ElapsedMilliseconds > MaxTotalDownloadMs)
+                {
+                    throw new IOException("Güncelleme indirmesi toplam zaman aşımını (120 sn) aştı.");
+                }
+
                 HttpWebRequest request = (HttpWebRequest)WebRequest.Create(currentUri);
                 request.Method = "GET";
                 request.UserAgent = UpdaterUserAgent;
@@ -459,8 +544,8 @@ namespace SandDPI
                 request.AllowAutoRedirect = false;
                 request.KeepAlive = false;
                 request.Timeout = HttpTimeoutMs;
-                request.ReadWriteTimeout = HttpTimeoutMs;
-                request.Proxy = WebRequest.DefaultWebProxy;
+                request.ReadWriteTimeout = StallTimeoutMs;
+                request.Proxy = NetworkTools.GetUnifiedWebProxy();
 
                 HttpWebResponse response = null;
                 try
@@ -524,15 +609,27 @@ namespace SandDPI
                             throw new IOException("Sunucudan veri akışı alınamadı.");
                         }
 
+                        if (responseStream.CanTimeout)
+                        {
+                            try { responseStream.ReadTimeout = StallTimeoutMs; } catch { }
+                        }
+
                         using (FileStream fileStream = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None))
                         {
                             byte[] buffer = new byte[16384];
                             long totalRead = 0;
                             int lastReportedPercent = 0;
                             int bytesRead;
+                            Stopwatch stallSw = Stopwatch.StartNew();
 
                             while ((bytesRead = responseStream.Read(buffer, 0, buffer.Length)) > 0)
                             {
+                                stallSw.Restart();
+                                if (totalSw.ElapsedMilliseconds > MaxTotalDownloadMs)
+                                {
+                                    throw new IOException("Güncelleme indirmesi toplam zaman aşımını (120 sn) aştı.");
+                                }
+
                                 totalRead += bytesRead;
                                 if (totalRead > MaxDownloadBytes)
                                 {
@@ -555,6 +652,11 @@ namespace SandDPI
                                         ReportProgress(onProgress, percent);
                                     }
                                 }
+                            }
+
+                            if (stallSw.ElapsedMilliseconds > StallTimeoutMs)
+                            {
+                                throw new IOException("İndirme akışı durakladı (zaman aşımı).");
                             }
 
                             if (totalRead == 0)
@@ -682,33 +784,127 @@ namespace SandDPI
                     int lastSlash = exeNormalized.LastIndexOf('/');
                     string exeParentPrefix = lastSlash >= 0 ? exeNormalized.Substring(0, lastSlash + 1) : string.Empty;
                     string listsPrefix = exeParentPrefix + "lists/";
+                    string licensesPrefix = exeParentPrefix + "licenses/";
                     string fullListsRoot = Path.GetFullPath(targetListsRoot);
                     if (!fullListsRoot.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal))
                     {
                         fullListsRoot += Path.DirectorySeparatorChar;
                     }
+                    string targetLicensesRoot = Path.Combine(stagingDir, "licenses");
+                    string fullLicensesRoot = Path.GetFullPath(targetLicensesRoot);
+                    if (!fullLicensesRoot.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal))
+                    {
+                        fullLicensesRoot += Path.DirectorySeparatorChar;
+                    }
+
+                    string[] rootCompanionFiles = new string[]
+                    {
+                        "WinDivert.dll",
+                        "WinDivert64.sys",
+                        "LICENSE"
+                    };
 
                     for (int i = 0; i < archive.Entries.Count; i++)
                     {
                         ZipArchiveEntry entry = archive.Entries[i];
                         string normalized = NormalizeZipEntryPath(entry.FullName);
-                        if (string.IsNullOrEmpty(normalized) ||
-                            normalized.EndsWith("/", StringComparison.Ordinal) ||
-                            !normalized.StartsWith(listsPrefix, StringComparison.OrdinalIgnoreCase))
+                        if (string.IsNullOrEmpty(normalized) || normalized.EndsWith("/", StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+
+                        // Stage root companion files (WinDivert.dll, WinDivert64.sys, LICENSE) alongside SandDPI.exe
+                        bool handledRootCompanion = false;
+                        for (int c = 0; c < rootCompanionFiles.Length; c++)
+                        {
+                            string expectedPath = exeParentPrefix + rootCompanionFiles[c];
+                            if (string.Equals(normalized, expectedPath, StringComparison.OrdinalIgnoreCase))
+                            {
+                                string destCompanion = Path.GetFullPath(Path.Combine(stagingDir, rootCompanionFiles[c]));
+                                if (destCompanion.StartsWith(fullStagingRoot, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    if (entry.Length > budget)
+                                    {
+                                        error = "ZIP paketi izin verilen boyut sınırını aşıyor.";
+                                        return false;
+                                    }
+                                    budget -= CopyEntryBounded(entry, destCompanion, budget);
+                                }
+                                handledRootCompanion = true;
+                                break;
+                            }
+                        }
+                        if (handledRootCompanion)
+                        {
+                            continue;
+                        }
+
+                        // Stage licenses/*.txt
+                        if (normalized.StartsWith(licensesPrefix, StringComparison.OrdinalIgnoreCase))
+                        {
+                            string licRel = normalized.Substring(licensesPrefix.Length);
+                            if (licRel.Length > 0 &&
+                                licRel.IndexOf('/') < 0 &&
+                                licRel.EndsWith(".txt", StringComparison.OrdinalIgnoreCase) &&
+                                licRel.IndexOfAny(Path.GetInvalidFileNameChars()) < 0)
+                            {
+                                string destLic = Path.GetFullPath(Path.Combine(targetLicensesRoot, licRel));
+                                if (destLic.StartsWith(fullLicensesRoot, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    if (entry.Length > budget)
+                                    {
+                                        error = "ZIP paketi izin verilen boyut sınırını aşıyor.";
+                                        return false;
+                                    }
+                                    Directory.CreateDirectory(targetLicensesRoot);
+                                    budget -= CopyEntryBounded(entry, destLic, budget);
+                                }
+                            }
+                            continue;
+                        }
+
+                        if (!normalized.StartsWith(listsPrefix, StringComparison.OrdinalIgnoreCase))
                         {
                             continue;
                         }
 
                         string rel = normalized.Substring(listsPrefix.Length);
-                        if (rel.Length == 0 ||
-                            rel.IndexOf('/') >= 0 ||
-                            !rel.EndsWith(".txt", StringComparison.OrdinalIgnoreCase) ||
-                            rel.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+                        if (rel.Length == 0 || !rel.EndsWith(".txt", StringComparison.OrdinalIgnoreCase))
                         {
                             continue;
                         }
 
-                        string destFile = Path.GetFullPath(Path.Combine(targetListsRoot, rel));
+                        // Never overwrite user's personal custom domain list
+                        if (string.Equals(rel, "user_custom.txt", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        string subDir = null;
+                        string fileNameOnly = rel;
+                        int slashIdx = rel.IndexOf('/');
+                        if (slashIdx >= 0)
+                        {
+                            // Allow one level under lists/countries/*.txt
+                            if (!rel.StartsWith("countries/", StringComparison.OrdinalIgnoreCase))
+                            {
+                                continue;
+                            }
+                            fileNameOnly = rel.Substring("countries/".Length);
+                            if (fileNameOnly.Length == 0 || fileNameOnly.IndexOf('/') >= 0)
+                            {
+                                continue;
+                            }
+                            subDir = "countries";
+                        }
+
+                        if (fileNameOnly.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+                        {
+                            continue;
+                        }
+
+                        string destDir = subDir != null ? Path.Combine(targetListsRoot, subDir) : targetListsRoot;
+                        string destFile = Path.GetFullPath(Path.Combine(destDir, fileNameOnly));
                         if (!destFile.StartsWith(fullListsRoot, StringComparison.OrdinalIgnoreCase))
                         {
                             continue;
@@ -720,7 +916,7 @@ namespace SandDPI
                             return false;
                         }
 
-                        Directory.CreateDirectory(targetListsRoot);
+                        Directory.CreateDirectory(destDir);
                         budget -= CopyEntryBounded(entry, destFile, budget);
                     }
                 }
@@ -729,6 +925,7 @@ namespace SandDPI
             }
             catch (Exception ex)
             {
+                ErrorLogger.Error("AutoUpdater", "ZIP paketi açılamadı", ex);
                 error = "ZIP paketi açılamadı: " + ex.Message;
                 return false;
             }
@@ -873,8 +1070,9 @@ namespace SandDPI
                     File.Delete(path);
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                ErrorLogger.Warn("AutoUpdater", "Geçici dosya silinemedi: " + ex.Message);
             }
         }
 
@@ -887,8 +1085,9 @@ namespace SandDPI
                     Directory.Delete(path, true);
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                ErrorLogger.Warn("AutoUpdater", "Geçici klasör silinemedi: " + ex.Message);
             }
         }
     }

@@ -8,6 +8,7 @@ namespace SandDPI
         public string Name { get; set; }
         public DpiMode Mode { get; set; }
         public string DnsServer { get; set; }
+        public ushort DnsPort { get; set; }
         public bool UseDoH { get; set; }
         public string DoHUrl { get; set; }
         public bool BlockQuic { get; set; }
@@ -20,6 +21,7 @@ namespace SandDPI
             Name = string.Empty;
             Mode = DpiMode.ZeroStutterAutoTtl;
             DnsServer = "1.1.1.1";
+            DnsPort = 53;
             UseDoH = false;
             DoHUrl = "https://1.1.1.1/dns-query";
             BlockQuic = true;
@@ -37,16 +39,50 @@ namespace SandDPI
             bool blockQuic,
             string descriptionTr,
             string descriptionEn)
+            : this(id, name, mode, dnsServer, ExtractPortOrDefault(dnsServer, 53), useDoH, doHUrl, blockQuic, descriptionTr, descriptionEn)
+        {
+        }
+
+        public IspPreset(
+            string id,
+            string name,
+            DpiMode mode,
+            string dnsServer,
+            ushort dnsPort,
+            bool useDoH,
+            string doHUrl,
+            bool blockQuic,
+            string descriptionTr,
+            string descriptionEn)
         {
             Id = id ?? string.Empty;
             Name = name ?? string.Empty;
             Mode = mode;
             DnsServer = dnsServer ?? "1.1.1.1";
+            DnsPort = dnsPort == 0 ? (ushort)53 : dnsPort;
             UseDoH = useDoH;
             DoHUrl = doHUrl ?? string.Empty;
             BlockQuic = blockQuic;
             DescriptionTr = descriptionTr ?? string.Empty;
             DescriptionEn = descriptionEn ?? string.Empty;
+        }
+
+        private static ushort ExtractPortOrDefault(string dnsServer, ushort defaultPort)
+        {
+            if (string.IsNullOrEmpty(dnsServer))
+            {
+                return defaultPort;
+            }
+            int colon = dnsServer.LastIndexOf(':');
+            if (colon > 0 && colon + 1 < dnsServer.Length)
+            {
+                ushort parsed;
+                if (ushort.TryParse(dnsServer.Substring(colon + 1).Trim(), out parsed) && parsed > 0)
+                {
+                    return parsed;
+                }
+            }
+            return defaultPort;
         }
 
         public string GetDescription(string lang)
@@ -73,18 +109,20 @@ namespace SandDPI
                 "superonline",
                 "Superonline Fiber",
                 DpiMode.SuperonlineBadSeq,
-                "1.1.1.1",
+                "94.140.14.140",
+                53,
                 true,
-                "https://1.1.1.1/dns-query",
+                "https://dns.adguard-dns.com/dns-query",
                 true,
-                "Superonline Fiber DPI filtresi için BadSeq + Cloudflare DoH (1.1.1.1) + QUIC engelleme.",
-                "BadSeq + Cloudflare DoH (1.1.1.1) + QUIC blocking tuned for Superonline Fiber DPI."),
+                "Superonline Fiber DPI filtresi için BadSeq + AdGuard DoH + QUIC engelleme.",
+                "BadSeq + AdGuard DoH + QUIC blocking tuned for Superonline Fiber DPI."),
 
             new IspPreset(
                 "turktelekom",
                 "Türk Telekom",
                 DpiMode.ZeroStutterAutoTtl,
                 "1.1.1.1",
+                53,
                 false,
                 "https://1.1.1.1/dns-query",
                 true,
@@ -92,10 +130,23 @@ namespace SandDPI
                 "Zero-stutter Auto-TTL + Cloudflare DNS (1.1.1.1) tuned for Türk Telekom lines."),
 
             new IspPreset(
+                "vodafone",
+                "Vodafone Fiber / Net",
+                DpiMode.ZeroStutterAutoTtl,
+                "94.140.14.140",
+                53,
+                true,
+                "https://dns.adguard-dns.com/dns-query",
+                true,
+                "Vodafone Fiber / Net için Auto-TTL + AdGuard DoH (DNS yönlendirme koruması) + QUIC engelleme.",
+                "Auto-TTL + AdGuard DoH (DNS hijack protection) + QUIC blocking tuned for Vodafone Fiber / Net."),
+
+            new IspPreset(
                 "turknet",
                 "TurkNet",
                 DpiMode.PureFragmentation,
                 "1.1.1.1",
+                53,
                 false,
                 "https://1.1.1.1/dns-query",
                 true,
@@ -107,6 +158,7 @@ namespace SandDPI
                 "Kablonet",
                 DpiMode.ZeroStutterAutoTtl,
                 "208.67.222.222:5353",
+                5353,
                 false,
                 "https://1.1.1.1/dns-query",
                 true,
@@ -155,6 +207,7 @@ namespace SandDPI
                 p.Name,
                 p.Mode,
                 p.DnsServer,
+                p.DnsPort,
                 p.UseDoH,
                 p.DoHUrl,
                 p.BlockQuic,

@@ -1,0 +1,18 @@
+SandDPI Third-Party Software Notices
+====================================
+
+SandDPI itself is licensed under the GNU General Public License v3.0 (GPL-3.0).
+See the LICENSE file in the repository/distribution root for full terms.
+
+This distribution bundles the following third-party component:
+
+1. WinDivert 2.2.2
+------------------
+- Copyright: Copyright (C) basil00
+- License:   Dual-licensed under the GNU Lesser General Public License v3.0
+             (LGPL-3.0) or the GNU General Public License v2.0 (GPL-2.0)
+- Files:     WinDivert.dll, WinDivert64.sys (unmodified official x64 signed binaries)
+- License Text: licenses/LICENSE-windivert.txt
+- Official Release & Source Code:
+  https://github.com/basil00/WinDivert/releases/tag/v2.2.2
+  https://reqrypt.org/windivert.html

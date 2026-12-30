@@ -53,4 +53,3 @@ signal.org
 # Facebook (Mart & Eylul 2025 bant daraltma — OONI TR)
 facebook.com
 fbcdn.net
-#### Alıntılanan çalışmalar

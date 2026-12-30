@@ -6,104 +6,34 @@ on:
       - main
     tags:
       - 'v*'
+  pull_request:
+    branches:
+      - main
 
 permissions:
   contents: read
 
 jobs:
-  build-verify:
-    name: Build Verify (win64)
-    if: "!startsWith(github.ref, 'refs/tags/v')"
+  build-and-test:
+    name: Build & Test (win64)
     runs-on: windows-latest
     permissions:
       contents: read
 
     steps:
+      # Pin action major tags (or pin to full commit SHAs for strict supply-chain locking)
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Compile SandDPI.exe
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-
-          $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-          if (-not (Test-Path -LiteralPath $csc)) {
-            throw "C# compiler not found at: $csc"
-          }
-
-          $sources = @(
-            Get-ChildItem -Path 'src' -Filter '*.cs' -File |
-              Sort-Object -Property Name |
-              ForEach-Object { Join-Path 'src' $_.Name }
-          )
-          if ($sources.Count -eq 0) {
-            throw 'No C# source files found under src\'
-          }
-
-          if (Test-Path -LiteralPath 'SandDPI.exe') {
-            Remove-Item -LiteralPath 'SandDPI.exe' -Force
-          }
-
-          $cscArgs = @(
-            '/nologo'
-            '/target:winexe'
-            '/platform:x64'
-            '/optimize+'
-            '/utf8output'
-            '/win32manifest:src\app.manifest'
-            '/win32icon:src\app.ico'
-            '/r:System.dll'
-            '/r:System.Core.dll'
-            '/r:System.Drawing.dll'
-            '/r:System.Windows.Forms.dll'
-            '/r:System.ServiceProcess.dll'
-            '/r:System.IO.Compression.dll'
-            '/r:System.IO.Compression.FileSystem.dll'
-            '/out:SandDPI.exe'
-          )
-
-          & $csc @cscArgs @sources
-          if ($LASTEXITCODE -ne 0) {
-            throw "csc.exe failed with exit code $LASTEXITCODE"
-          }
-
-      - name: Verify compiled binary
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if (-not (Test-Path -LiteralPath 'SandDPI.exe')) {
-            throw 'Build verification failed: SandDPI.exe was not produced.'
-          }
-          $exe = Get-Item -LiteralPath 'SandDPI.exe'
-          if ($exe.Length -le 0) {
-            throw 'Build verification failed: SandDPI.exe is empty.'
-          }
-          $header = [System.IO.File]::ReadAllBytes($exe.FullName)
-          if ($header.Length -lt 2 -or $header[0] -ne 0x4D -or $header[1] -ne 0x5A) {
-            throw 'Build verification failed: SandDPI.exe is not a valid PE executable.'
-          }
-          $sha256 = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-          Write-Host "Verified SandDPI.exe ($($exe.Length) bytes, SHA-256: $sha256)"
-
-  build-and-release:
-    name: Build & Release (win64)
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: windows-latest
-    permissions:
-      contents: write
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Verify release tag matches CurrentVersion
+      - name: Verify release tag matches code metadata
+        if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           $ErrorActionPreference = 'Stop'
           $tagVersion = ($env:RELEASE_TAG -replace '^[vV]', '') -replace '[-+].*$', ''
+
           $ntContent = Get-Content -LiteralPath 'src\NetworkTools.cs' -Raw -Encoding UTF8
           $m = [regex]::Match($ntContent, 'public\s+const\s+string\s+CurrentVersion\s*=\s*"([^"]+)"')
           if (-not $m.Success) {
@@ -113,14 +43,39 @@ jobs:
           if ($codeVersion -ne $tagVersion) {
             throw "Release tag '$($env:RELEASE_TAG)' (version $tagVersion) does not match NetworkTools.CurrentVersion ($codeVersion)."
           }
-          Write-Host "Verified release tag $($env:RELEASE_TAG) matches CurrentVersion $codeVersion"
+
+          if (Test-Path -LiteralPath 'src\AssemblyInfo.cs') {
+            $asmContent = Get-Content -LiteralPath 'src\AssemblyInfo.cs' -Raw -Encoding UTF8
+            $am = [regex]::Match($asmContent, 'AssemblyInformationalVersion\("([^"]+)"\)')
+            if ($am.Success -and $am.Groups[1].Value.Trim() -ne $tagVersion) {
+              throw "Release tag '$($env:RELEASE_TAG)' (version $tagVersion) does not match src\AssemblyInfo.cs ($($am.Groups[1].Value.Trim()))."
+            }
+          }
+
+          Write-Host "Verified release tag $($env:RELEASE_TAG) matches version $codeVersion"
 
       - name: Compile SandDPI.exe
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
 
-          $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          $fwDir = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319'
+          $fwCsc = Join-Path $fwDir 'csc.exe'
+          $roslynCsc = $null
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (Test-Path -LiteralPath $vswhere) {
+            $vsPath = (& $vswhere -latest -products * -requires Microsoft.Component.MSBuild -property installationPath 2>$null | Select-Object -First 1)
+            if (-not [string]::IsNullOrWhiteSpace($vsPath)) {
+              $candidate = Join-Path $vsPath 'MSBuild\Current\Bin\Roslyn\csc.exe'
+              if (Test-Path -LiteralPath $candidate) {
+                $roslynCsc = $candidate
+              }
+            }
+          }
+
+          $useRoslyn = $null -ne $roslynCsc
+          $csc = if ($useRoslyn) { $roslynCsc } else { $fwCsc }
           if (-not (Test-Path -LiteralPath $csc)) {
             throw "C# compiler not found at: $csc"
           }
@@ -134,10 +89,9 @@ jobs:
             throw 'No C# source files found under src\'
           }
 
-          Write-Host "Compiling $($sources.Count) source file(s):"
-          $sources | ForEach-Object { Write-Host "  - $_" }
+          Write-Host "Compiler: $csc (Deterministic: $useRoslyn)"
+          Write-Host "Compiling $($sources.Count) source file(s)..."
 
-          # Remove any pre-existing binary so verification guarantees a fresh build
           if (Test-Path -LiteralPath 'SandDPI.exe') {
             Remove-Item -LiteralPath 'SandDPI.exe' -Force
           }
@@ -150,6 +104,19 @@ jobs:
             '/utf8output'
             '/win32manifest:src\app.manifest'
             '/win32icon:src\app.ico'
+          )
+
+          if ($useRoslyn) {
+            $cscArgs += @(
+              '/deterministic+'
+              '/langversion:5'
+              '/nostdlib+'
+              "/lib:$fwDir"
+              '/r:mscorlib.dll'
+            )
+          }
+
+          $cscArgs += @(
             '/r:System.dll'
             '/r:System.Core.dll'
             '/r:System.Drawing.dll'
@@ -157,6 +124,7 @@ jobs:
             '/r:System.ServiceProcess.dll'
             '/r:System.IO.Compression.dll'
             '/r:System.IO.Compression.FileSystem.dll'
+            '/r:System.Runtime.Serialization.dll'
             '/out:SandDPI.exe'
           )
 
@@ -169,55 +137,41 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-
           if (-not (Test-Path -LiteralPath 'SandDPI.exe')) {
             throw 'Build verification failed: SandDPI.exe was not produced.'
           }
-
           $exe = Get-Item -LiteralPath 'SandDPI.exe'
           if ($exe.Length -le 0) {
             throw 'Build verification failed: SandDPI.exe is empty.'
           }
-
           $header = [System.IO.File]::ReadAllBytes($exe.FullName)
           if ($header.Length -lt 2 -or $header[0] -ne 0x4D -or $header[1] -ne 0x5A) {
             throw 'Build verification failed: SandDPI.exe is not a valid PE executable.'
           }
-
           $sha256 = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           Write-Host "Verified SandDPI.exe ($($exe.Length) bytes, SHA-256: $sha256)"
 
-      - name: Package release archive and checksums
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Download and verify pinned WinDivert 2.2.2
         shell: pwsh
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           $ErrorActionPreference = 'Stop'
-
-          $tag = $env:RELEASE_TAG
-          $zipName = "SandDPI-$tag-win64.zip"
-          $distDir = Join-Path (Get-Location) 'dist'
-          $stageDir = Join-Path $distDir 'stage'
-
-          if (Test-Path -LiteralPath $distDir) {
-            Remove-Item -LiteralPath $distDir -Recurse -Force
-          }
-          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
-
-          # Download official signed open-source WinDivert 2.2.2 driver if not present in repo
           if (-not (Test-Path -LiteralPath 'WinDivert.dll') -or -not (Test-Path -LiteralPath 'WinDivert64.sys')) {
-            $wdZip = Join-Path $distDir 'WinDivert-2.2.2-A.zip'
-            $wdExtract = Join-Path $distDir 'windivert_extract'
+            $wdTmp = Join-Path $env:RUNNER_TEMP 'windivert_dl'
+            $wdZip = Join-Path $wdTmp 'WinDivert-2.2.2-A.zip'
+            $wdExtract = Join-Path $wdTmp 'extract'
             $wdUrl = 'https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip'
             $expectedWdSha256 = '63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15'
+
+            New-Item -ItemType Directory -Path $wdTmp -Force | Out-Null
             Write-Host "Downloading official WinDivert 2.2.2 from $wdUrl ..."
             Invoke-WebRequest -Uri $wdUrl -OutFile $wdZip -UseBasicParsing
+
             $actualWdSha256 = (Get-FileHash -LiteralPath $wdZip -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($actualWdSha256 -ne $expectedWdSha256) {
               throw "WinDivert archive SHA-256 mismatch! Expected: $expectedWdSha256, Actual: $actualWdSha256"
             }
             Write-Host "Verified WinDivert-2.2.2-A.zip SHA-256: $actualWdSha256"
+
             Expand-Archive -Path $wdZip -DestinationPath $wdExtract -Force
             $wdDll = Get-ChildItem -Path $wdExtract -Filter 'WinDivert.dll' -Recurse | Where-Object { $_.DirectoryName -match 'x64$' } | Select-Object -First 1
             $wdSys = Get-ChildItem -Path $wdExtract -Filter 'WinDivert64.sys' -Recurse | Where-Object { $_.DirectoryName -match 'x64$' } | Select-Object -First 1
@@ -228,11 +182,124 @@ jobs:
             Copy-Item -LiteralPath $wdSys.FullName -Destination 'WinDivert64.sys' -Force
           }
 
+      - name: Run automated unit tests (offline + native WinDivert filter check)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\tests\run-tests.ps1 -Offline -Headless -WinDivertDir (Get-Location).Path
+          if ($LASTEXITCODE -ne 0) {
+            throw "Automated tests failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Upload verified build binaries for release job
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanddpi-win64-binaries
+          retention-days: 1
+          path: |
+            SandDPI.exe
+            WinDivert.dll
+            WinDivert64.sys
+
+  release:
+    name: Package & Publish Release (win64)
+    needs: build-and-test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download verified build binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: sanddpi-win64-binaries
+          path: .
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $tag = $env:RELEASE_TAG
+          $cleanVer = ($tag -replace '^[vV]', '') -replace '[-+].*$', ''
+          $setupBaseName = "SandDPI-$tag-setup"
+
+          $iscc = $null
+          $cmdIscc = Get-Command 'iscc' -ErrorAction SilentlyContinue
+          if ($cmdIscc) {
+            $iscc = $cmdIscc.Source
+          } else {
+            $candidates = @(
+              (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
+              (Join-Path ${env:ProgramFiles} 'Inno Setup 6\ISCC.exe')
+            )
+            foreach ($p in $candidates) {
+              if (Test-Path -LiteralPath $p) {
+                $iscc = $p
+                break
+              }
+            }
+          }
+
+          if (-not $iscc) {
+            Write-Host 'Inno Setup not pre-installed; installing via Chocolatey...'
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "choco install innosetup failed with exit code $LASTEXITCODE"
+            }
+            $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          }
+
+          if (-not (Test-Path -LiteralPath $iscc)) {
+            throw "Inno Setup compiler (ISCC.exe) not found."
+          }
+
+          New-Item -ItemType Directory -Path 'dist' -Force | Out-Null
+          & $iscc 'installer\SandDPI.iss' "/DMyAppVersion=$cleanVer" "/DOutputBaseName=$setupBaseName"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC.exe failed with exit code $LASTEXITCODE"
+          }
+
+          $setupExe = Join-Path 'dist' "$setupBaseName.exe"
+          if (-not (Test-Path -LiteralPath $setupExe)) {
+            throw "Expected installer was not created: $setupExe"
+          }
+          Write-Host "Built installer: $setupExe ($((Get-Item -LiteralPath $setupExe).Length) bytes)"
+
+      - name: Package release archive and SHA256SUMS.txt
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $tag = $env:RELEASE_TAG
+          $zipName = "SandDPI-$tag-win64.zip"
+          $setupName = "SandDPI-$tag-setup.exe"
+          $distDir = Join-Path (Get-Location) 'dist'
+          $stageDir = Join-Path $distDir 'stage'
+
+          if (Test-Path -LiteralPath $stageDir) {
+            Remove-Item -LiteralPath $stageDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+
           $requiredFiles = @(
             'SandDPI.exe'
             'WinDivert.dll'
             'WinDivert64.sys'
+            'LICENSE'
             'README.md'
+            'README.en.md'
           )
           foreach ($file in $requiredFiles) {
             if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
@@ -252,28 +319,52 @@ jobs:
             Copy-Item -LiteralPath $dir -Destination $stageDir -Recurse
           }
 
-          $distExe = Join-Path $distDir 'SandDPI.exe'
-          $distZip = Join-Path $distDir $zipName
+          if (-not (Test-Path -LiteralPath (Join-Path $stageDir 'licenses\THIRD-PARTY-NOTICES.txt'))) {
+            throw 'Required license notice missing: licenses\THIRD-PARTY-NOTICES.txt'
+          }
 
-          Copy-Item -LiteralPath 'SandDPI.exe' -Destination $distExe
+          $distZip = Join-Path $distDir $zipName
+          $distSetup = Join-Path $distDir $setupName
+          if (-not (Test-Path -LiteralPath $distSetup -PathType Leaf)) {
+            throw "Required installer missing: $distSetup"
+          }
+
           Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath $distZip -CompressionLevel Optimal -Force
 
-          $exeHash = (Get-FileHash -LiteralPath $distExe -Algorithm SHA256).Hash.ToLowerInvariant()
           $zipHash = (Get-FileHash -LiteralPath $distZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $setupHash = (Get-FileHash -LiteralPath $distSetup -Algorithm SHA256).Hash.ToLowerInvariant()
+          $exeHash = (Get-FileHash -LiteralPath 'SandDPI.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          $wdDllHash = (Get-FileHash -LiteralPath 'WinDivert.dll' -Algorithm SHA256).Hash.ToLowerInvariant()
+          $wdSysHash = (Get-FileHash -LiteralPath 'WinDivert64.sys' -Algorithm SHA256).Hash.ToLowerInvariant()
 
-          $checksumContent = "$exeHash  SandDPI.exe`n$zipHash  $zipName`n"
+          $checksumLines = @(
+            "$zipHash  $zipName"
+            "$setupHash  $setupName"
+            "# Component checksums (inside archive / installer):"
+            "# $exeHash  SandDPI.exe"
+            "# $wdDllHash  WinDivert.dll"
+            "# $wdSysHash  WinDivert64.sys"
+          )
+          $checksumContent = ($checksumLines -join "`n") + "`n"
           $checksumPath = Join-Path $distDir 'SHA256SUMS.txt'
           [System.IO.File]::WriteAllText($checksumPath, $checksumContent, [System.Text.UTF8Encoding]::new($false))
 
-          Write-Host "Packaged $zipName and generated SHA256SUMS.txt:"
+          Write-Host "Packaged $zipName + $setupName and generated SHA256SUMS.txt:"
           Get-Content -LiteralPath $checksumPath
 
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/SandDPI-${{ github.ref_name }}-win64.zip
+            dist/SandDPI-${{ github.ref_name }}-setup.exe
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
             dist/SandDPI-${{ github.ref_name }}-win64.zip
+            dist/SandDPI-${{ github.ref_name }}-setup.exe
             dist/SHA256SUMS.txt
