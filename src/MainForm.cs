@@ -140,6 +140,8 @@ namespace SandDPI
         private SettingsForm _settingsForm;
         private DiagnosticsForm _diagnosticsForm;
         private UpdateCheckResult _pendingUpdate;
+        private DpiScaleAdapter _dpiAdapter;
+        private float _baselineScale = 1.0f;
 
         public MainForm()
             : this(false)
@@ -173,7 +175,8 @@ namespace SandDPI
             this.Font = Theme.FontBody;
             this.DoubleBuffered = true;
             this.ShowInTaskbar = !startMinimized;
-            this.ClientSize = new Size(Theme.Scale(this, 440), Theme.Scale(this, 520));
+            _baselineScale = Theme.GetDpiScale(this);
+            this.ClientSize = new Size(Theme.Scale(_baselineScale, 440), Theme.Scale(_baselineScale, 520));
 
             _windowIcon = AppIcon.CreateAppIcon();
             this.Icon = _windowIcon;
@@ -186,6 +189,8 @@ namespace SandDPI
             BuildErrorPanel();
             BuildFooter();
             BuildTrayIcon();
+
+            _dpiAdapter = new DpiScaleAdapter(this, 440, 520, _baselineScale);
 
             _pingTimer = new System.Windows.Forms.Timer();
             _pingTimer.Interval = 6000;
@@ -201,6 +206,7 @@ namespace SandDPI
             if (ensureHandle != IntPtr.Zero)
             {
                 SyncHotkeys();
+                _dpiAdapter.SyncToCurrentMonitor();
             }
 
             ApplyLocalization();
@@ -209,6 +215,16 @@ namespace SandDPI
             RefreshVisualState();
 
             StartBackgroundStartupTasks();
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            if (_dpiAdapter != null)
+            {
+                _dpiAdapter.SyncToCurrentMonitor();
+                AlignInfoChangeButton();
+            }
         }
 
         protected override void SetVisibleCore(bool value)
@@ -240,6 +256,19 @@ namespace SandDPI
                 if (id == HotkeyIdOverlay)
                 {
                     ToggleMiniOverlayByHotkey();
+                    return;
+                }
+            }
+
+            if (m.Msg == Theme.WmDpiChanged && _dpiAdapter != null)
+            {
+                if (_dpiAdapter.HandleWmDpiChanged(ref m))
+                {
+                    AlignInfoChangeButton();
+                    if (_bodyState == BodyState.Error)
+                    {
+                        LayoutErrorCardButtons();
+                    }
                     return;
                 }
             }
@@ -2181,6 +2210,11 @@ namespace SandDPI
                 if (_toolTip != null)
                 {
                     _toolTip.Dispose();
+                }
+                if (_dpiAdapter != null)
+                {
+                    _dpiAdapter.Dispose();
+                    _dpiAdapter = null;
                 }
                 if (_windowIcon != null)
                 {

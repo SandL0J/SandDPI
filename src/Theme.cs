@@ -30,6 +30,38 @@ namespace SandDPI
 
         [DllImport("user32.dll")]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+
+        [DllImport("shcore.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT
+        {
+            public int X;
+            public int Y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        private const uint MonitorDefaultToNearest = 2;
+        private const int MdtEffectiveDpi = 0;
+        public const int WmDpiChanged = 0x02E0;
+
+        [DllImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern IntPtr GetDC(IntPtr hWnd);
 
         [DllImport("user32.dll")]
@@ -381,30 +413,36 @@ namespace SandDPI
             ApplyDarkScrollbarCore(hwnd);
         }
 
-        public static float GetDpiScale(Control c)
+        private static volatile bool _getDpiForMonitorUnavailable;
+
+        public static float GetSystemDpiScale()
         {
-            if (!_getDpiForWindowUnavailable)
+            return SystemDpiScale;
+        }
+
+        public static float GetMonitorDpiScaleAtPoint(Point screenPoint)
+        {
+            if (!_getDpiForMonitorUnavailable)
             {
                 try
                 {
-                    Control probe = c;
-                    while (probe != null && !probe.IsDisposed)
+                    POINT pt;
+                    pt.X = screenPoint.X;
+                    pt.Y = screenPoint.Y;
+                    IntPtr hmon = MonitorFromPoint(pt, MonitorDefaultToNearest);
+                    if (hmon != IntPtr.Zero)
                     {
-                        if (probe.IsHandleCreated)
+                        uint dpiX;
+                        uint dpiY;
+                        if (GetDpiForMonitor(hmon, MdtEffectiveDpi, out dpiX, out dpiY) == 0 && dpiX >= 96 && dpiX <= 480)
                         {
-                            uint dpi = GetDpiForWindow(probe.Handle);
-                            if (dpi >= 96 && dpi <= 480)
-                            {
-                                return dpi / 96.0f;
-                            }
-                            break;
+                            return dpiX / 96.0f;
                         }
-                        probe = probe.Parent;
                     }
                 }
                 catch (EntryPointNotFoundException)
                 {
-                    _getDpiForWindowUnavailable = true;
+                    _getDpiForMonitorUnavailable = true;
                 }
                 catch
                 {
@@ -412,6 +450,128 @@ namespace SandDPI
             }
 
             return SystemDpiScale;
+        }
+
+        public static float GetMonitorDpiScale(IntPtr hwnd)
+        {
+            if (hwnd != IntPtr.Zero)
+            {
+                if (!_getDpiForWindowUnavailable)
+                {
+                    try
+                    {
+                        uint dpi = GetDpiForWindow(hwnd);
+                        if (dpi >= 96 && dpi <= 480)
+                        {
+                            return dpi / 96.0f;
+                        }
+                    }
+                    catch (EntryPointNotFoundException)
+                    {
+                        _getDpiForWindowUnavailable = true;
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                if (!_getDpiForMonitorUnavailable)
+                {
+                    try
+                    {
+                        IntPtr hmon = MonitorFromWindow(hwnd, MonitorDefaultToNearest);
+                        if (hmon != IntPtr.Zero)
+                        {
+                            uint dpiX;
+                            uint dpiY;
+                            if (GetDpiForMonitor(hmon, MdtEffectiveDpi, out dpiX, out dpiY) == 0 && dpiX >= 96 && dpiX <= 480)
+                            {
+                                return dpiX / 96.0f;
+                            }
+                        }
+                    }
+                    catch (EntryPointNotFoundException)
+                    {
+                        _getDpiForMonitorUnavailable = true;
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            return SystemDpiScale;
+        }
+
+        public static float ClampScaleToWorkingArea(float rawScale, int logicalW, int logicalH, Rectangle workingArea)
+        {
+            float scale = rawScale > 0.1f ? rawScale : 1.0f;
+            if (logicalW <= 0 || logicalH <= 0 || workingArea.Width <= 0 || workingArea.Height <= 0)
+            {
+                return scale;
+            }
+
+            int availW = Math.Max(320, workingArea.Width - 24);
+            int availH = Math.Max(320, workingArea.Height - 52);
+
+            float maxScaleW = (availW * 0.88f) / logicalW;
+            float maxScaleH = (availH * 0.72f) / logicalH;
+            float maxFit = Math.Min(maxScaleW, maxScaleH);
+
+            if (scale > maxFit)
+            {
+                scale = maxFit;
+            }
+            if (scale < 0.82f)
+            {
+                scale = 0.82f;
+            }
+            return scale;
+        }
+
+        public static float GetWindowScale(Form form, int logicalW, int logicalH)
+        {
+            Screen scr = null;
+            float rawScale;
+            if (form != null && !form.IsDisposed && form.IsHandleCreated)
+            {
+                rawScale = GetMonitorDpiScale(form.Handle);
+                scr = Screen.FromControl(form);
+            }
+            else if (form != null && form.Owner != null && !form.Owner.IsDisposed && form.Owner.IsHandleCreated)
+            {
+                rawScale = GetMonitorDpiScale(form.Owner.Handle);
+                scr = Screen.FromControl(form.Owner);
+            }
+            else
+            {
+                Point pt = Cursor.Position;
+                rawScale = GetMonitorDpiScaleAtPoint(pt);
+                scr = Screen.FromPoint(pt);
+            }
+
+            if (scr == null)
+            {
+                scr = Screen.PrimaryScreen;
+            }
+
+            Rectangle wa = scr != null ? scr.WorkingArea : new Rectangle(0, 0, 1920, 1080);
+            return ClampScaleToWorkingArea(rawScale, logicalW, logicalH, wa);
+        }
+
+        public static float GetDpiScale(Control c)
+        {
+            Control probe = c;
+            while (probe != null && !probe.IsDisposed)
+            {
+                if (probe.IsHandleCreated)
+                {
+                    return GetMonitorDpiScale(probe.Handle);
+                }
+                probe = probe.Parent;
+            }
+
+            return GetMonitorDpiScaleAtPoint(Cursor.Position);
         }
 
         public static int Scale(Control c, int px)
@@ -613,6 +773,362 @@ namespace SandDPI
                     return new Font(fallbackFamily, sizePt, FontStyle.Regular, GraphicsUnit.Point);
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// Drift-free PerMonitorV2 DPI scaling helper for fixed-layout WinForms windows.
+    /// Snapshots baseline logical bounds, fonts, and custom control metrics once,
+    /// then reapplies them cleanly on WM_DPICHANGED or screen working-area changes.
+    /// </summary>
+    public sealed class DpiScaleAdapter : IDisposable
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeRect
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        private sealed class ControlSnapshot
+        {
+            public Control Ctrl;
+            public Rectangle BaseBounds;
+            public float BaseFontPx;
+            public string FontFamilyName;
+            public FontStyle FontStyle;
+            public bool IsSharedThemeFont;
+            public int BaseCornerRadius = -1;
+            public int BaseBarThickness = -1;
+            public int BaseColumnWidthsSum;
+            public int[] BaseColumnWidths;
+        }
+
+        private readonly Form _form;
+        private readonly int _logicalW;
+        private readonly int _logicalH;
+        private readonly float _baselineScale;
+        private readonly List<ControlSnapshot> _snapshots = new List<ControlSnapshot>();
+        private readonly List<Font> _ownedFonts = new List<Font>();
+        private float _currentScale;
+        private bool _applying;
+
+        public float CurrentScale { get { return _currentScale; } }
+
+        public DpiScaleAdapter(Form form, int logicalW, int logicalH, float baselineScale)
+        {
+            _form = form;
+            _logicalW = logicalW;
+            _logicalH = logicalH;
+            _baselineScale = baselineScale > 0.1f ? baselineScale : 1.0f;
+            _currentScale = _baselineScale;
+
+            if (_form != null)
+            {
+                CaptureTree(_form);
+            }
+        }
+
+        private void CaptureTree(Control root)
+        {
+            for (int i = 0; i < root.Controls.Count; i++)
+            {
+                Control c = root.Controls[i];
+                if (c == null || c.IsDisposed)
+                {
+                    continue;
+                }
+
+                ControlSnapshot snap = new ControlSnapshot();
+                snap.Ctrl = c;
+                Rectangle b = c.Bounds;
+                snap.BaseBounds = new Rectangle(b.X, b.Y, b.Width, b.Height);
+
+                Font f = c.Font;
+                if (f != null)
+                {
+                    float sysScale = Theme.GetSystemDpiScale();
+                    float pxAtBase = (f.Unit == GraphicsUnit.Point)
+                        ? (f.Size * (96.0f / 72.0f) * sysScale)
+                        : f.Size;
+                    snap.BaseFontPx = pxAtBase / _baselineScale;
+                    snap.FontFamilyName = f.FontFamily.Name;
+                    snap.FontStyle = f.Style;
+                    snap.IsSharedThemeFont =
+                        ReferenceEquals(f, Theme.FontHero) ||
+                        ReferenceEquals(f, Theme.FontTitle) ||
+                        ReferenceEquals(f, Theme.FontSection) ||
+                        ReferenceEquals(f, Theme.FontBody) ||
+                        ReferenceEquals(f, Theme.FontPrimaryCta) ||
+                        ReferenceEquals(f, Theme.FontCaption) ||
+                        ReferenceEquals(f, Theme.FontMono);
+                }
+
+                CalmCardPanel card = c as CalmCardPanel;
+                if (card != null)
+                {
+                    snap.BaseCornerRadius = card.CornerRadius;
+                }
+                else
+                {
+                    CalmButton btn = c as CalmButton;
+                    if (btn != null)
+                    {
+                        snap.BaseCornerRadius = btn.CornerRadius;
+                    }
+                    else
+                    {
+                        SegmentedControl seg = c as SegmentedControl;
+                        if (seg != null)
+                        {
+                            snap.BaseCornerRadius = seg.CornerRadius;
+                        }
+                        else
+                        {
+                            CalmProgressBar pb = c as CalmProgressBar;
+                            if (pb != null)
+                            {
+                                snap.BaseBarThickness = pb.BarThickness;
+                            }
+                        }
+                    }
+                }
+
+                DataGridView dgv = c as DataGridView;
+                if (dgv != null && dgv.Columns.Count > 0)
+                {
+                    snap.BaseColumnWidths = new int[dgv.Columns.Count];
+                    int sum = 0;
+                    for (int col = 0; col < dgv.Columns.Count; col++)
+                    {
+                        snap.BaseColumnWidths[col] = dgv.Columns[col].Width;
+                        sum += dgv.Columns[col].Width;
+                    }
+                    snap.BaseColumnWidthsSum = sum;
+                }
+
+                _snapshots.Add(snap);
+
+                if (!(c is DataGridView) && c.Controls.Count > 0)
+                {
+                    CaptureTree(c);
+                }
+            }
+        }
+
+        public void SyncToCurrentMonitor()
+        {
+            if (_form == null || _form.IsDisposed || _applying)
+            {
+                return;
+            }
+
+            float desired = Theme.GetWindowScale(_form, _logicalW, _logicalH);
+            if (Math.Abs(desired - _currentScale) > 0.02f)
+            {
+                ApplyScale(desired, null);
+            }
+        }
+
+        public bool HandleWmDpiChanged(ref Message m)
+        {
+            if (_form == null || _form.IsDisposed || _applying)
+            {
+                return false;
+            }
+
+            int newDpi = (int)(m.WParam.ToInt64() & 0xFFFF);
+            if (newDpi < 96 || newDpi > 480)
+            {
+                return false;
+            }
+
+            Rectangle suggested = Rectangle.Empty;
+            if (m.LParam != IntPtr.Zero)
+            {
+                try
+                {
+                    NativeRect nr = (NativeRect)Marshal.PtrToStructure(m.LParam, typeof(NativeRect));
+                    suggested = new Rectangle(nr.Left, nr.Top, nr.Right - nr.Left, nr.Bottom - nr.Top);
+                }
+                catch
+                {
+                }
+            }
+
+            Screen targetScr = !suggested.IsEmpty
+                ? Screen.FromRectangle(suggested)
+                : Screen.FromControl(_form);
+            Rectangle wa = targetScr != null ? targetScr.WorkingArea : new Rectangle(0, 0, 1920, 1080);
+
+            float rawScale = newDpi / 96.0f;
+            float targetScale = Theme.ClampScaleToWorkingArea(rawScale, _logicalW, _logicalH, wa);
+
+            Point? anchor = !suggested.IsEmpty
+                ? (Point?)new Point(suggested.Left, suggested.Top)
+                : null;
+            ApplyScale(targetScale, anchor);
+            return true;
+        }
+
+        public void ApplyScale(float targetScale, Point? targetLocation)
+        {
+            if (_form == null || _form.IsDisposed || _applying)
+            {
+                return;
+            }
+
+            float ratio = targetScale / _baselineScale;
+            if (ratio <= 0.1f)
+            {
+                return;
+            }
+
+            _applying = true;
+            try
+            {
+                _form.SuspendLayout();
+
+                int newClientW = (int)Math.Round(_logicalW * targetScale);
+                int newClientH = (int)Math.Round(_logicalH * targetScale);
+                _form.ClientSize = new Size(newClientW, newClientH);
+
+                if (targetLocation.HasValue)
+                {
+                    _form.Location = targetLocation.Value;
+                }
+
+                Dictionary<string, Font> fontReuse = new Dictionary<string, Font>(StringComparer.Ordinal);
+                List<Font> newFonts = new List<Font>();
+
+                for (int i = 0; i < _snapshots.Count; i++)
+                {
+                    ControlSnapshot snap = _snapshots[i];
+                    Control c = snap.Ctrl;
+                    if (c == null || c.IsDisposed)
+                    {
+                        continue;
+                    }
+
+                    int x = (int)Math.Round(snap.BaseBounds.X * ratio);
+                    int y = (int)Math.Round(snap.BaseBounds.Y * ratio);
+                    int w = Math.Max(1, (int)Math.Round(snap.BaseBounds.Width * ratio));
+                    int h = Math.Max(1, (int)Math.Round(snap.BaseBounds.Height * ratio));
+
+                    // Preserve exact 1px divider hairlines
+                    if (snap.BaseBounds.Height == 1)
+                    {
+                        h = 1;
+                    }
+                    if (snap.BaseBounds.Width == 1)
+                    {
+                        w = 1;
+                    }
+
+                    c.Bounds = new Rectangle(x, y, w, h);
+
+                    if (snap.BaseFontPx > 0.5f && !string.IsNullOrEmpty(snap.FontFamilyName))
+                    {
+                        float scaledPx = Math.Max(8.0f, snap.BaseFontPx * targetScale);
+                        string fKey = snap.FontFamilyName + "|" + ((int)snap.FontStyle) + "|" + ((int)Math.Round(scaledPx * 4.0f));
+                        Font scaledFont;
+                        if (!fontReuse.TryGetValue(fKey, out scaledFont))
+                        {
+                            try
+                            {
+                                scaledFont = new Font(snap.FontFamilyName, scaledPx, snap.FontStyle, GraphicsUnit.Pixel);
+                            }
+                            catch
+                            {
+                                scaledFont = c.Font;
+                            }
+                            if (scaledFont != null && !ReferenceEquals(scaledFont, c.Font))
+                            {
+                                newFonts.Add(scaledFont);
+                            }
+                            fontReuse[fKey] = scaledFont;
+                        }
+                        if (scaledFont != null)
+                        {
+                            c.Font = scaledFont;
+                        }
+                    }
+
+                    if (snap.BaseCornerRadius > 0)
+                    {
+                        int r = Math.Max(2, (int)Math.Round(snap.BaseCornerRadius * ratio));
+                        CalmCardPanel card = c as CalmCardPanel;
+                        if (card != null)
+                        {
+                            card.CornerRadius = r;
+                        }
+                        else
+                        {
+                            CalmButton btn = c as CalmButton;
+                            if (btn != null)
+                            {
+                                btn.CornerRadius = r;
+                            }
+                            else
+                            {
+                                SegmentedControl seg = c as SegmentedControl;
+                                if (seg != null)
+                                {
+                                    seg.CornerRadius = r;
+                                }
+                            }
+                        }
+                    }
+
+                    if (snap.BaseBarThickness > 0)
+                    {
+                        CalmProgressBar pb = c as CalmProgressBar;
+                        if (pb != null)
+                        {
+                            pb.BarThickness = Math.Max(3, (int)Math.Round(snap.BaseBarThickness * ratio));
+                        }
+                    }
+
+                    DataGridView dgv = c as DataGridView;
+                    if (dgv != null && snap.BaseColumnWidths != null && dgv.Columns.Count == snap.BaseColumnWidths.Length)
+                    {
+                        for (int col = 0; col < dgv.Columns.Count; col++)
+                        {
+                            if (dgv.Columns[col].AutoSizeMode != DataGridViewAutoSizeColumnMode.Fill)
+                            {
+                                dgv.Columns[col].Width = Math.Max(36, (int)Math.Round(snap.BaseColumnWidths[col] * ratio));
+                            }
+                        }
+                    }
+                }
+
+                // Dispose previous adapter-owned fonts after assigning replacements
+                for (int i = 0; i < _ownedFonts.Count; i++)
+                {
+                    try { _ownedFonts[i].Dispose(); } catch { }
+                }
+                _ownedFonts.Clear();
+                _ownedFonts.AddRange(newFonts);
+
+                _currentScale = targetScale;
+                _form.ResumeLayout(true);
+                _form.Invalidate(true);
+            }
+            finally
+            {
+                _applying = false;
+            }
+        }
+
+        public void Dispose()
+        {
+            for (int i = 0; i < _ownedFonts.Count; i++)
+            {
+                try { _ownedFonts[i].Dispose(); } catch { }
+            }
+            _ownedFonts.Clear();
         }
     }
 }

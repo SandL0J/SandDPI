@@ -31,6 +31,8 @@ namespace SandDPI
         private int _activeTab;
         private bool _suppressEvents;
         private Icon _windowIcon;
+        private DpiScaleAdapter _dpiAdapter;
+        private float _baselineScale = 1.0f;
 
         // Tab 0: General
         private Panel _tabGeneral;
@@ -149,7 +151,8 @@ namespace SandDPI
             this.Font = Theme.FontBody;
             this.DoubleBuffered = true;
             this.KeyPreview = true;
-            this.ClientSize = new Size(Theme.Scale(this, 640), Theme.Scale(this, 520));
+            _baselineScale = Theme.GetDpiScale(this);
+            this.ClientSize = new Size(Theme.Scale(_baselineScale, 640), Theme.Scale(_baselineScale, 520));
 
             _windowIcon = AppIcon.CreateAppIcon();
             this.Icon = _windowIcon;
@@ -159,9 +162,19 @@ namespace SandDPI
             _countryPacks = CountryPacks.DiscoverAll(AppDomain.CurrentDomain.BaseDirectory);
 
             BuildLayout();
+            _dpiAdapter = new DpiScaleAdapter(this, 640, 520, _baselineScale);
             ApplyLocalization();
             BindSettingsToControls();
             SwitchTab(_activeTab);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == Theme.WmDpiChanged && _dpiAdapter != null && _dpiAdapter.HandleWmDpiChanged(ref m))
+            {
+                return;
+            }
+            base.WndProc(ref m);
         }
 
         public void SelectTab(int index)
@@ -187,6 +200,10 @@ namespace SandDPI
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
+            if (_dpiAdapter != null)
+            {
+                _dpiAdapter.SyncToCurrentMonitor();
+            }
             ApplySitesCueBanners();
             LoadAutoStartAsync();
         }
@@ -1855,10 +1872,18 @@ namespace SandDPI
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && _windowIcon != null)
+            if (disposing)
             {
-                _windowIcon.Dispose();
-                _windowIcon = null;
+                if (_dpiAdapter != null)
+                {
+                    _dpiAdapter.Dispose();
+                    _dpiAdapter = null;
+                }
+                if (_windowIcon != null)
+                {
+                    _windowIcon.Dispose();
+                    _windowIcon = null;
+                }
             }
             base.Dispose(disposing);
         }

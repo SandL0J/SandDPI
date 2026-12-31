@@ -43,6 +43,8 @@ namespace SandDPI
         private RichTextBox _rtbLog;
         private Timer _logTimer;
         private readonly List<string> _logBuffer = new List<string>(256);
+        private DpiScaleAdapter _dpiAdapter;
+        private float _baselineScale = 1.0f;
         private const int MaxVisibleLogLines = 500;
         private bool _showingEmptyLogPlaceholder;
 
@@ -76,19 +78,30 @@ namespace SandDPI
             this.Font = Theme.FontBody;
             this.DoubleBuffered = true;
             this.KeyPreview = true;
-            this.ClientSize = new Size(Theme.Scale(this, 640), Theme.Scale(this, 500));
+            _baselineScale = Theme.GetDpiScale(this);
+            this.ClientSize = new Size(Theme.Scale(_baselineScale, 640), Theme.Scale(_baselineScale, 500));
 
             _windowIcon = AppIcon.CreateAppIcon();
             this.Icon = _windowIcon;
             Theme.ApplyDarkTitleBar(this);
 
             BuildLayout();
+            _dpiAdapter = new DpiScaleAdapter(this, 640, 500, _baselineScale);
             ApplyLocalization();
             SwitchTab(_activeTab);
 
             _logTimer = new Timer();
             _logTimer.Interval = 350;
             _logTimer.Tick += OnLogTimerTick;
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == Theme.WmDpiChanged && _dpiAdapter != null && _dpiAdapter.HandleWmDpiChanged(ref m))
+            {
+                return;
+            }
+            base.WndProc(ref m);
         }
 
         public void SelectTab(int index)
@@ -390,6 +403,10 @@ namespace SandDPI
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
+            if (_dpiAdapter != null)
+            {
+                _dpiAdapter.SyncToCurrentMonitor();
+            }
             UpdateLogTimerState();
             if (_activeTab == 2)
             {
@@ -1012,6 +1029,11 @@ namespace SandDPI
                     _logTimer.Stop();
                     _logTimer.Dispose();
                     _logTimer = null;
+                }
+                if (_dpiAdapter != null)
+                {
+                    _dpiAdapter.Dispose();
+                    _dpiAdapter = null;
                 }
                 if (_windowIcon != null)
                 {
